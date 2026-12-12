@@ -483,21 +483,25 @@ fn charge_word(charging: bool, battery: Option<u8>) -> &'static str {
     }
 }
 
-/// A mouse that reports quarters is low at 25% whenever the threshold is below
-/// that: its next level, 0, reads as asleep, so it would never be low.
-fn is_low(s: &Status, threshold: u8) -> bool {
-    threshold > 0
-        && !s.charging
-        && s.battery
-            .is_some_and(|b| b <= threshold.max(s.battery_step))
+/// The level at and below which `s` is low: the threshold, or 25% for a mouse
+/// that reports quarters and a threshold below that, as its next level, 0,
+/// reads as asleep, so it would never be low.
+fn low_level(s: &Status, threshold: u8) -> u8 {
+    threshold.max(s.battery_step)
 }
 
-/// How far above the threshold, or above the level a drop was notified at,
-/// the battery must climb to re-arm the low-battery notification.
+fn is_low(s: &Status, threshold: u8) -> bool {
+    threshold > 0 && !s.charging && s.battery.is_some_and(|b| b <= low_level(s, threshold))
+}
+
+/// How far above the level it's low at (`low_level()`), or above the level a
+/// drop was notified at, the battery must climb to re-arm the low-battery
+/// notification.
 const REARM_RISE: u8 = 5;
 
 /// Decides when the low-battery notification is due: once per drop to the
-/// threshold, and again only after charging or climbing `REARM_RISE` above it.
+/// threshold, and again only after charging or climbing `REARM_RISE` above
+/// the level it's low at (`low_level()`).
 ///
 /// Widgets restart `watch` often (GNOME on every unlock, every widget on a
 /// settings change), so a notified drop is also remembered in a file of its
@@ -549,7 +553,7 @@ impl LowWarning {
         if self.notified.is_none() && self.charged_since(level) {
             self.notified = Some(false);
         }
-        if s.charging || level > threshold.saturating_add(REARM_RISE) {
+        if s.charging || level > low_level(s, threshold).saturating_add(REARM_RISE) {
             if self.notified != Some(false) {
                 self.forget();
             }
@@ -1599,6 +1603,17 @@ mod tests {
             low_warnings(readings.clone(), 50),
             [(true, true), (true, false), (true, false), (true, false)],
             "a threshold above 25 is used as is"
+        );
+        assert_eq!(
+            low_warnings([50, 25, 25, 50, 25].map(quarters), 10),
+            [
+                (false, false),
+                (true, true),
+                (true, false),
+                (false, false),
+                (true, true)
+            ],
+            "a threshold below 25 notifies at 25 and re-arms above it"
         );
         assert_eq!(low_warnings(readings, 0), [(false, false); 4], "0 is off");
         assert!(

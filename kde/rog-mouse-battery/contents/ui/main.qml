@@ -164,11 +164,13 @@ PlasmoidItem {
     }
 
     // Once per drop to the threshold, re-armed by charging or climbing 5%
-    // above it, as `rogctl watch` decides for the other widgets.
+    // above it, as `rogctl watch` decides for the other widgets. `!s.low`: a
+    // mouse that reports quarters is low at 25% under a lower threshold, so
+    // 25 mustn't re-arm.
     function checkLowBattery(key, s) {
         if (lowThreshold <= 0 || s.battery === undefined || s.state !== "connected")
             return;
-        if (s.charging || s.battery > lowThreshold + 5) {
+        if (s.charging || (!s.low && s.battery > lowThreshold + 5)) {
             lowNotified[key] = false;
         } else if (s.low && !lowNotified[key]) {
             lowNotified[key] = true;
