@@ -34,7 +34,7 @@ below).
   it sleeps (across restarts too, in rogctl's state directory), reads each
   device on its own schedule, notices a device plugged in or out within 10 s, sets `low` (and `notify_low` on the one
   line a notification is due: once per drop, re-armed by charging or rising 5% above the
-  threshold, and with `--json` remembered across restarts in rogctl's state directory),
+  level it's low at (the threshold, or 25% for a mouse that reports quarters), and with `--json` remembered across restarts in rogctl's state directory),
   reports its `pid`, re-reads every device on SIGUSR1, and exits once its stdout's reader
   goes away.
 - Widgets pass `--device` and `--low-threshold`, restart `rogctl` when the binary, device,

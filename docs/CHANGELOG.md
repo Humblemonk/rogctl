@@ -6,6 +6,15 @@ have, run `rogctl --version`, or look at the end of the footer in `rogctl settin
 
 Releases that need you to do something after upgrading have an **Upgrading** note.
 
+## 2.10.0
+
+### Fixed
+
+- Mice that report the battery in 25% steps (Chakram, Gladius II Wireless, Keris Wireless and
+  EVA Edition, Pugio II, Strix Carry, Strix Impact II Wireless) now get the low-battery
+  notification at 25% when the low-battery threshold is below 20%. Since 2.6.0 the widgets
+  showed them as low there but never notified.
+
 ## 2.9.0 — 2026-11-26
 
 A bug hunt across rogctl and its widgets: settings changes only ever send what you asked

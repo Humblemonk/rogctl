@@ -267,7 +267,8 @@ sleeping keyboard is read every 10 seconds without reading an awake mouse that o
 has every device, the ones not read that time with their last status (and no `notify_low`).
 
 `notify_low` is set once when the battery drops to the threshold. It's set again only after
-the device has charged or risen 5% above the threshold, so a notification on it won't repeat.
+the device has charged or risen 5% above the level it counts as low at (25% for a mouse that
+reports quarters, under a lower threshold), so a notification on it won't repeat.
 With `--json`, a new `watch` remembers what an earlier one notified, so a widget restarting
 it (on a screen unlock or a settings change) doesn't notify the same drop again: a file per
 device and threshold in `$XDG_STATE_HOME/rogctl/low-battery`, such as
