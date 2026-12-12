@@ -173,7 +173,9 @@ is older, they send a desktop notification with `notify-send` naming the
 version they last checked with in `$XDG_STATE_HOME/rogctl/notified`). For Noctalia, DMS and
 Quickshell this goes by the record, which also holds the version, so your own edits don't
 count; for KDE and GNOME, by the installed files and the version in their `metadata.json`.
-`rogctl configure` with no desktop names the out-of-date ones too.
+`rogctl configure` with no desktop names the out-of-date ones too, and `rogctl settings`
+does on the row above its footer while no other message is shown: it checks each time it
+starts.
 
 ## Exit codes
 

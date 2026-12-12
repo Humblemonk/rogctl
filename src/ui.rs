@@ -224,13 +224,20 @@ fn draw_screen(frame: &mut Frame, app: &App) -> Option<Hits> {
     // Red is for errors; ✓ and ✗ tell them apart without colour too. A long
     // error ("…, but not saved on the mouse: …") wraps across the terminal's
     // width, each line indented by one column.
-    let message_lines: Vec<Line> = app.message.as_ref().map_or_else(Vec::new, |m| {
-        let (mark, style) = if m.error {
-            ("✗", ACCENT)
-        } else {
-            ("✓", BOLD)
-        };
-        let text = format!("{mark} {}", m.text);
+    // With no message, the row tells of an out-of-date widget, if any.
+    let message = match (&app.message, &app.widget_notice) {
+        (Some(m), _) => {
+            let (mark, style) = if m.error {
+                ("✗", ACCENT)
+            } else {
+                ("✓", BOLD)
+            };
+            Some((format!("{mark} {}", m.text), style))
+        }
+        (None, Some(notice)) => Some((notice.clone(), BOLD)),
+        (None, None) => None,
+    };
+    let message_lines: Vec<Line> = message.map_or_else(Vec::new, |(text, style)| {
         wrap_words(&text, usize::from(frame_width) - 1, message_room)
             .into_iter()
             .map(|line| Line::styled(format!(" {line}"), style))
@@ -1184,6 +1191,24 @@ mod tests {
             wide.contains("Tab next mouse") && wide.ends_with(version),
             "{wide}"
         );
+    }
+
+    /// An out-of-date widget is named on the message row, above the footer,
+    /// at the smallest size too, until a message takes the row.
+    #[test]
+    fn an_outdated_widget_shows_above_the_footer() {
+        let model = app::find_model(app::DEMO_MODEL).unwrap();
+        let mut app = demo(model);
+        let notice = "DankMaterialShell widget out of date: rogctl configure dms";
+        app.widget_notice = Some(notice.to_owned());
+        let above_footer = |app: &App| {
+            let screen = render(app, MIN_SIZE.0, MIN_SIZE.1);
+            let lines: Vec<&str> = screen.lines().collect();
+            lines[lines.len() - 2].to_owned()
+        };
+        assert_eq!(above_footer(&app), format!(" {notice}"));
+        app.ok("Saved");
+        assert_eq!(above_footer(&app), " ✓ Saved");
     }
 
     /// Red at or below the mouse's warning level, unless charging or the

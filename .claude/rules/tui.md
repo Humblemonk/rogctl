@@ -139,6 +139,10 @@ several models looks and behaves the same on all of them.
   connected, just `r`, `?`, `q` (and Tab with several mice); with help open, just Esc. When
   they don't fit, the version goes first, then the least needed keys (`footer_line()`); at
   80 columns that's only Esc, when Tab shows. Outside help, `?` and `q` are never dropped.
+- **Out-of-date widget:** while there's no message, the message row above the footer names an
+  installed widget that's out of date and its `rogctl configure` command, in white bold
+  (`App::widget_notice`, from `configure::outdated_notice()` once at startup, demo
+  included). A message takes the row; Esc clearing it brings the notice back.
 - **Colours** follow GearLink's ROG theme: near-black, white text, grey detail, one red
   accent (the header's `///`, focus band, active stage, pending edit, switches that are on,
   errors, the header's battery at or below the mouse's low-battery warning). Nothing else is

@@ -284,6 +284,9 @@ pub struct App {
     pub demo: bool,
     /// Mice found, for offering Tab.
     pub devices: usize,
+    /// Which installed widget is out of date and how to update it, shown on
+    /// the message row while there's no message; checked once at startup.
+    pub widget_notice: Option<String>,
 }
 
 impl App {
@@ -300,6 +303,7 @@ impl App {
             quit: false,
             demo,
             devices: 0,
+            widget_notice: None,
         }
     }
 

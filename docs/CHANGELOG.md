@@ -6,6 +6,13 @@ have, run `rogctl --version`, or look at the end of the footer in `rogctl settin
 
 Releases that need you to do something after upgrading have an **Upgrading** note.
 
+## 2.10.1 — 2026-12-12
+
+### Added
+
+- `rogctl settings` says above its footer when an installed widget is out of date, with the
+  `rogctl configure` command that updates it.
+
 ## 2.10.0 — 2026-12-12
 
 ### Fixed

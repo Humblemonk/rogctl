@@ -281,6 +281,26 @@ fn outdated() -> Vec<Desktop> {
         .collect()
 }
 
+/// For `rogctl settings`, above its footer: which installed widget to update,
+/// and how. `None` when none is out of date.
+pub fn outdated_notice() -> Option<String> {
+    notice(&outdated())
+}
+
+/// Names the one widget, or for several, points at the listing, which marks
+/// each.
+fn notice(stale: &[Desktop]) -> Option<String> {
+    match stale {
+        [] => None,
+        [desktop] => Some(format!(
+            "{} widget out of date: rogctl configure {}",
+            desktop.title(),
+            desktop.name()
+        )),
+        [..] => Some("Widgets out of date: rogctl configure".to_owned()),
+    }
+}
+
 /// `false` when the widget isn't installed, or rogctl can't tell.
 fn is_outdated(desktop: Desktop) -> Result<bool> {
     match desktop {
@@ -1584,6 +1604,19 @@ mod tests {
 
         fs::remove_dir_all(&widget.dir).unwrap();
         assert_eq!(widget.is_outdated(), Ok(false), "deleted by hand");
+    }
+
+    #[test]
+    fn notice_names_one_widget_or_points_at_the_listing() {
+        assert_eq!(notice(&[]), None);
+        assert_eq!(
+            notice(&[Desktop::Noctalia]).as_deref(),
+            Some("Noctalia widget out of date: rogctl configure noctalia")
+        );
+        assert_eq!(
+            notice(&[Desktop::Noctalia, Desktop::Dms]).as_deref(),
+            Some("Widgets out of date: rogctl configure")
+        );
     }
 
     #[test]
