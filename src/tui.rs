@@ -45,6 +45,7 @@ pub fn run(demo: Option<Option<String>>) -> ExitCode {
     }
 
     let mut app = App::new(demo_model.is_some());
+    app.widget_notice = crate::configure::outdated_notice();
     let mut session = Session::default();
     match demo_model {
         Some(model) => {
