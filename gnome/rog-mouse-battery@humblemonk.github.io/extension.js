@@ -151,8 +151,10 @@ const Indicator = GObject.registerClass(
           Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE,
         );
       } catch (e) {
+        // A bare name is looked up on PATH; a path is the user's own.
         this._publishError(
-          e.matches(GLib.SpawnError, GLib.SpawnError.NOENT)
+          e.matches(GLib.SpawnError, GLib.SpawnError.NOENT) &&
+            !this._binary.includes("/")
             ? _("%s not found on PATH").format(this._binary)
             : _("Could not start %s: %s").format(this._binary, e.message),
         );

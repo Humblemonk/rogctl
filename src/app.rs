@@ -308,8 +308,8 @@ impl App {
     }
 
     /// Shows what was just read. Keeps the focus, drops any unsent edit, and
-    /// drops the message if the mouse came or went: it was about the old
-    /// screen. Callers set a message after this.
+    /// drops the message if the mouse came, went or is another model: it was
+    /// about the old screen. Callers set a message after this.
     pub fn show(
         &mut self,
         model: Option<&'static Model>,
@@ -317,7 +317,9 @@ impl App {
         reading: Option<Reading>,
         settings: MouseSettings,
     ) {
-        if self.link != link {
+        // Another model too: one plugged in (Tab drops it itself).
+        let other_mouse = self.model.map(|m| m.name) != model.map(|m| m.name);
+        if self.link != link || other_mouse {
             self.message = None;
         }
         self.model = model;
@@ -693,13 +695,13 @@ impl App {
     /// a DPI stage the active one.
     fn confirm(&mut self) -> Option<Action> {
         let control = self.focused()?;
-        let f = self.features()?;
+        self.features()?;
         let edit = self.edit.take().filter(|e| e.control == control);
         let value = match edit {
             Some(edit) => edit.value,
             None => match (control, self.value(control)?) {
-                // Only the mouse's DPI button picks the stage on some mice.
-                (Control::Stage(_), _) if !f.dpi.switchable => return None,
+                // `activate()` says why where only the mouse's DPI button
+                // picks the stage.
                 (Control::Stage(i), _) => return self.applying(self.activate(i), None),
                 (_, Value::Switch(on)) => Value::Switch(!on),
                 // Other values change with ←/→ first.
@@ -1486,7 +1488,9 @@ mod tests {
         assert_eq!(press(&mut app, KeyCode::Enter), None, "already active");
 
         let mut app = demo("ROG Chakram");
+        assert_ne!(app.settings.active_stage, Some(0));
         assert_eq!(press(&mut app, KeyCode::Enter), None, "not switchable");
+        assert!(app.message.is_some(), "says why");
     }
 
     #[test]

@@ -115,10 +115,12 @@ PluginComponent {
         onRunningChanged: {
             if (running)
                 return;
+            // A path that fails may exist but not be executable; a bare
+            // name is looked up on PATH.
             if (!root.watchStarted)
                 root.publish({
                     devices: [],
-                    error: root.tr("%1 not found on PATH").arg(command[0])
+                    error: (command[0].includes("/") ? root.tr("Could not start %1") : root.tr("%1 not found on PATH")).arg(command[0])
                 });
             root.watchStarted = false;
             restartTimer.start();

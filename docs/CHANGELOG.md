@@ -6,6 +6,56 @@ have, run `rogctl --version`, or look at the end of the footer in `rogctl settin
 
 Releases that need you to do something after upgrading have an **Upgrading** note.
 
+## 2.11.0 — 2026-12-13
+
+### Fixed
+
+- The Plasma widget notifies a low battery once per drop, as the other widgets do: two
+  panels showing it each notified, and it notified again at every login while the device was
+  still low.
+- The Plasma widget shows a sleeping device's last level after a login, as the other widgets
+  do, instead of "offline".
+- `rogctl settings` says when the mouse reads back something other than the change it took,
+  as `rogctl settings set` does, instead of a ✓.
+- `rogctl settings` says why Enter on a DPI stage does nothing on mice whose stage only
+  their DPI button changes, and no longer keeps the last message under another mouse after
+  Tab.
+- The Plasma widget notices a device plugged in or out, and a resume from suspend, within
+  10 seconds, as the other widgets do, instead of at its next refresh interval.
+- The DMS and Plasma widgets head their popup with the widget's name, not "Not connected",
+  while waiting for rogctl or when it failed.
+- A device rogctl isn't allowed to open says to install the udev rule, in every widget and
+  in `rogctl battery`, not only on the settings screen.
+- When an ROG Omni receiver doesn't say what's paired with it for a moment, such as just
+  after a resume, `rogctl watch` asks it again every 10 seconds instead of leaving the mouse
+  and keyboard off the widgets for a whole interval.
+- A pipe or other non-file in rogctl's state directory can no longer hang `rogctl battery`
+  or `rogctl watch` before their first line.
+- `rogctl settings import` of a Chakram X file exported on its cable skips a polling rate its
+  receiver doesn't take, with a note, instead of refusing the whole file.
+- `rogctl settings set effect=…` lists only the effects rogctl sets when it refuses a value.
+- The widgets say they couldn't start rogctl, not that it isn't on PATH, when the binary
+  set is a path that doesn't exist or can't be run.
+- If a mouse doesn't answer its advanced power saving read, `rogctl settings` leaves that
+  setting out and shows the rest, instead of taking the mouse for asleep. This only
+  affects mice other than the Harpe II Ace, whose power-saving packets are assumed.
+- `rogctl settings` shows a mouse that's asleep on its receiver as asleep, not as the error
+  its cable, plugged in only to charge, gives.
+- `rogctl configure quickshell --remove` works once the Quickshell config's `shell.qml` is
+  gone, instead of refusing with install advice and leaving the widget's files behind.
+
+### Changed
+
+- `rogctl battery --json` (and `--format waybar`) reports a sleeping device as
+  `rogctl watch` does: with its last level (`battery`, `battery_updated`,
+  `low_battery_warning`, `power_off_minutes`) and `low`. With `--json` it also sets
+  `notify_low`, from the same files as `watch`, so a drop is notified once across both.
+  Where rogctl's state directory can't be written, the Plasma widget therefore no longer
+  notifies, since `battery` can't remember a drop between runs.
+- `--json`, `--format` and `--low-threshold` are refused by the commands that don't use
+  them, as `--device` and `--interval` already were, instead of being ignored:
+  `rogctl list --json` used to print text and succeed.
+
 ## 2.10.1 — 2026-12-12
 
 ### Added

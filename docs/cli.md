@@ -31,9 +31,9 @@ shows the demo as another model from the [Supported mice](../README.md#supported
 | Option | Does |
 | --- | --- |
 | `--device DEVICE` | `battery` and `watch`: `mouse`, `keyboard` or `all`. Without it, the mouse, or a keyboard if no mouse is plugged in |
-| `--format FORMAT` | `text` (the default), `json` or `waybar` |
+| `--format FORMAT` | `battery`, `watch` and `settings get`: `text` (the default), `json` or `waybar` (`settings get` takes `text` or `json`) |
 | `--json` | Same as `--format json` |
-| `--low-threshold PCT` | Level at or below which the battery counts as low (default 20, 0 turns it off) |
+| `--low-threshold PCT` | `battery` and `watch`: level at or below which the battery counts as low (default 20, 0 turns it off) |
 | `--interval SECS` | `watch` only: seconds between reads while the device is awake, 1 to 86400 (default 60) |
 
 ## Settings from the command line
@@ -111,8 +111,9 @@ from the same model, and refuses one with a setting the model doesn't have, a va
 doesn't take or a setting given twice before changing anything. It skips, with a note, a
 setting that can't be changed now: a locked one, the Rainbow, Comet or Off effect, which
 rogctl shows but doesn't send, or one the mouse didn't report this time, such as lighting
-that didn't read, or a DPI stage beyond those the mouse uses now (on mice that use 2 to 4 of
-them).
+that didn't read, a DPI stage beyond those the mouse uses now (on mice that use 2 to 4 of
+them), or a value only the model's other connection takes (a 2000 to 8000 Hz polling rate,
+which a Chakram X takes on its cable but not on its receiver).
 
 A skipped setting keeps the mouse's value, not the file's, so the mouse can differ from the
 file afterwards, and the note names both values. `export` writes locked settings too, so this
@@ -229,7 +230,7 @@ Fields that don't apply are left out rather than set to `null`.
 | `hidraw` | The `/dev/hidraw` node it was read through |
 | `battery_updated` | Unix time when `battery` was last read from the device |
 | `error` | What went wrong, when `state` is `error` |
-| `notify_low` | `watch` only: `true` on the one line where a low-battery notification is due |
+| `notify_low` | JSON only: `true` on the one line where a low-battery notification is due |
 | `pid` | `watch` only: its process ID |
 
 A device stops answering while it sleeps. `watch` then keeps reporting the last level read,
@@ -237,16 +238,18 @@ with `"state":"asleep"`, and reads it every 10 seconds whatever `--interval` is 
 `--interval` if that's shorter), so one that wakes shows up within 10 seconds. It keeps
 each device's last level in `$XDG_STATE_HOME/rogctl/last-level`, so a new
 `watch` (a widget restarts it on a screen unlock or a settings change) shows a sleeping
-device's level and `battery_updated` too.
+device's level and `battery_updated` too, and so does `battery --json` (and
+`--format waybar`).
 
 Between reads, `watch` checks sysfs every 10 seconds for a device plugged in or out, and
 reads the devices again at once when one was, so one plugged in shows up within 10 seconds
 and one unplugged goes. It asks the devices what they are (an ROG Omni receiver, what's
 paired with it) only then, when it reads one (one is due, or on a refresh), once per
 `--interval` while it finds none, and every 10 seconds for a minute after a device was
-plugged in or out (a receiver may not answer yet) or while an Omni receiver can't be asked. Time
-the computer is suspended counts towards `--interval`, so a device is read within 10
-seconds of a resume if it was due. After an error it tries again in 5 seconds, then waits
+plugged in or out or went missing from a receiver still plugged in (a receiver may not
+answer yet), or while an Omni receiver can't be asked. Time the computer is suspended
+counts towards `--interval`, so a device is read within 10 seconds of a resume if it was
+due. After an error it tries again in 5 seconds, then waits
 twice as long each time, up to `--interval`. It exits with 0 once its output's reader goes
 away, such as a widget closing the pipe, without waiting for its next line.
 
@@ -280,9 +283,13 @@ charged while no `watch` saw it, as on another computer: it notifies at once if 
 low, else at the next drop. If that file can't be written, each `watch` remembers on its own.
 A `watch` that can't write its line removes the file again, for the next one to notify; one
 whose line was written but never read, by a widget closing just then, can't tell.
-Every `watch --json` shares these files, so one run in a terminal or a script can use up a
-widget's notification for that device and threshold; to try it, set `XDG_STATE_HOME` to a
-scratch directory.
+`battery --json` decides `notify_low` the same way, from the same files, so the Plasma
+widget, which runs it, notifies each drop once however many panels show it. It can't
+remember between runs on its own, so if that file can't be written, it sets no `notify_low`
+rather than one on every run. Every
+`watch --json` and `battery --json` shares these files, so one run in a terminal or a script
+can use up a widget's notification for that device and threshold; to try it, set
+`XDG_STATE_HOME` to a scratch directory.
 
 To read the devices right away instead of waiting for the next interval, run
 `rogctl refresh PID` with the `pid` from its output; `rogctl stop PID` stops it. Both signal

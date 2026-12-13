@@ -147,9 +147,10 @@ It prints the step left to do by hand, such as adding the widget to your panel. 
 after updating rogctl to update the widget, or add `--remove` to remove it. Waybar's config is
 yours, so for Waybar it prints the module to add rather than editing the config.
 
-If a widget says rogctl wasn't found, your desktop's `PATH` probably doesn't include
-`~/.cargo/bin`. Set the widget's **rogctl command** setting to the full path, such as
-`/home/you/.cargo/bin/rogctl`.
+If a widget says rogctl wasn't found, your desktop's `PATH` probably doesn't include the
+folder rogctl is in, such as `~/.local/bin` or `~/.cargo/bin`. Set the widget's **rogctl
+command** setting to the full path, such as `/home/you/.local/bin/rogctl`; `rogctl configure`
+prints it.
 
 ## Troubleshooting
 

@@ -140,10 +140,12 @@ Singleton {
         onRunningChanged: {
             if (running)
                 return;
+            // A path that fails may exist but not be executable; a bare
+            // name is looked up on PATH.
             if (!root._started)
                 root.report = {
                     devices: [],
-                    error: `${command[0]} not found on PATH`
+                    error: command[0].includes("/") ? `Could not start ${command[0]}` : `${command[0]} not found on PATH`
                 };
             root._started = false;
             restartTimer.start();

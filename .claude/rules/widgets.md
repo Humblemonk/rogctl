@@ -45,8 +45,10 @@ below).
   stream. A plugin can't stop a stream itself, so for a Noctalia that doesn't, the service
   also polls the settings in `update()` and stops `rogctl` with `rogctl stop PID`; the exit
   marker restarts it. A failed stop is logged once and not retried until the settings
-  change again. The Plasma widget polls one-shot `rogctl battery`, so it keeps its
-  own sleeping-level and notified-once state, per device (kind and name).
+  change again. The Plasma widget polls one-shot `rogctl battery --json`, which shares
+  `watch`'s state files: the sleeping level and `notify_low` come from rogctl there too.
+  Between reads it lists `/sys/class/hidraw` every 10 s and reads again when that changes or
+  the wall clock shows a resume, as `watch` notices both within 10 s.
 
 ## Keep them alike
 
