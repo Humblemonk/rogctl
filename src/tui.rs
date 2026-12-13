@@ -261,6 +261,8 @@ fn apply_action(app: &mut App, session: &mut Session, action: Action) -> bool {
                 return false;
             }
             session.current = (session.current + 1) % session.devices.len();
+            // It was about the mouse shown before, even one of the same model.
+            app.message = None;
             session.show_current(app);
             return true;
         }
@@ -289,9 +291,25 @@ fn apply_action(app: &mut App, session: &mut Session, action: Action) -> bool {
             }
             let asleep = app.link == Link::Asleep;
             let held = settings::read_back_holds(&before, &change, app);
-            match settings::describe(&applied.result, &done, wireless, &hidraw, asleep, held) {
-                Report::Done(text) => app.ok(text),
-                Report::Unsaved(text) | Report::Failed { text, .. } => app.error(text),
+            // Made, but the mouse doesn't hold it: say so, as `settings set` does.
+            let differs = match &applied.result {
+                Ok(()) => settings::read_back_differs(&before, &change, app)
+                    .map(|now| format!("The mouse took the change, but {now}")),
+                Err(ApplyError::NotSaved(_)) => settings::read_back_differs(&before, &change, app)
+                    .map(|now| {
+                        format!(
+                            "The mouse took the change (and didn't confirm saving it), but {now}"
+                        )
+                    }),
+                Err(ApplyError::Replaced | ApplyError::Open(_) | ApplyError::NotChanged(_)) => None,
+            };
+            match (
+                settings::describe(&applied.result, &done, wireless, &hidraw, asleep, held),
+                differs,
+            ) {
+                (_, Some(text)) => app.error(text),
+                (Report::Done(text), None) => app.ok(text),
+                (Report::Unsaved(text) | Report::Failed { text, .. }, None) => app.error(text),
             }
             return true;
         }

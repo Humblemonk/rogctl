@@ -37,7 +37,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::OnceLock;
@@ -133,7 +132,8 @@ struct Status {
     /// At or below `--low-threshold` and not charging.
     #[serde(skip_serializing_if = "is_false")]
     low: bool,
-    /// Set by `watch` on the one line where a low-battery notification is due.
+    /// Set by `watch` and `battery`, with JSON, on the one line where a
+    /// low-battery notification is due.
     #[serde(skip_serializing_if = "is_false")]
     notify_low: bool,
     /// The `watch` process, for `rogctl refresh` and `rogctl stop`.
@@ -315,7 +315,7 @@ fn read_first(devices: &[&Device]) -> Status {
             Ok(_) => Status::for_device(State::Asleep, dev),
             Err(e) if e.means_asleep(dev.model.wireless) => Status::for_device(State::Asleep, dev),
             Err(e) => Status {
-                error: Some(format!("{}: {e}", dev.hidraw.display())),
+                error: Some(read_error(&dev.hidraw, &e)),
                 ..Status::for_device(State::Error, dev)
             },
         };
@@ -440,13 +440,50 @@ fn cmd_battery(output: Output) -> ExitCode {
     // The Plasma widget runs `battery`, not `watch`.
     configure::notify_if_outdated();
     let mut statuses = poll(output.selection);
-    for status in &mut statuses {
-        status.low = is_low(status, output.low_threshold);
+    // The same state files as `watch`, so the Plasma widget, which polls
+    // this, shows a sleeping device's last level and notifies each drop once
+    // however many of it run, as the other widgets do.
+    let (low_dir, level_dir) = state_dirs(output.format);
+    track(
+        &mut statuses,
+        &mut HashMap::new(),
+        output.low_threshold,
+        low_dir.as_deref(),
+        level_dir.as_deref(),
+    );
+    // `watch` remembers a drop in memory when its file can't be written, but
+    // the next `battery` couldn't: notify only a drop on file, or every poll
+    // would notify it again.
+    for s in &mut statuses {
+        s.notify_low &= low_dir
+            .as_deref()
+            .zip(low_file_name((s.kind, s.device), output.low_threshold))
+            .is_some_and(|(dir, name)| dir.join(name).is_file());
     }
     if output.print(&mut statuses, None).is_err() {
+        // No one saw the line: the next read must notify.
+        if let Some(dir) = &low_dir {
+            for s in statuses.iter().filter(|s| s.notify_low) {
+                LowWarning::new(Some(dir), (s.kind, s.device), output.low_threshold).forget();
+            }
+        }
         return ExitCode::FAILURE;
     }
     ExitCode::from(exit_code(&statuses))
+}
+
+/// Where `battery` and `watch` keep notified drops (`LowWarning`) and each
+/// device's last level (`LastLevel`). A sleeping device's last level is kept
+/// for every format (Waybar too). Only JSON carries `notify_low`: a run in a
+/// terminal or Waybar, which notifies no one, mustn't use up a widget's
+/// notification.
+fn state_dirs(format: Format) -> (Option<PathBuf>, Option<PathBuf>) {
+    let state = configure::state_dir().ok();
+    let level_dir = state.as_ref().map(|d| d.join("last-level"));
+    let low_dir = state
+        .filter(|_| format == Format::Json)
+        .map(|d| d.join("low-battery"));
+    (low_dir, level_dir)
 }
 
 /// Remembers the last reading, and fills it back in while the same device
@@ -464,6 +501,19 @@ fn carry_over(status: &mut Status, last_known: &mut Option<Status>) {
         }
         State::Disconnected | State::Error => {}
     }
+}
+
+/// A read's error as every widget shows it. Permission denied gets what
+/// fixes it, as the settings screen and the readme say.
+fn read_error(hidraw: &Path, e: &device::QueryError) -> String {
+    let denied =
+        matches!(e, device::QueryError::Io(io) if io.kind() == io::ErrorKind::PermissionDenied);
+    let fix = if denied {
+        ". Install rogctl's udev rule, then replug the receiver or cable"
+    } else {
+        ""
+    };
+    format!("{}: {e}{fix}", hidraw.display())
 }
 
 /// Whether `NO_COLOR` asks for no colour (<https://no-color.org>): set and
@@ -576,7 +626,7 @@ impl LowWarning {
             return false;
         };
         let below = |path: &std::path::Path| {
-            fs::read_to_string(path)
+            configure::read_text(path)
                 .ok()
                 .and_then(|text| text.trim().parse::<u8>().ok())
                 .is_some_and(|notified| level > notified.saturating_add(REARM_RISE))
@@ -661,10 +711,10 @@ fn device_file_name((kind, name): DeviceKey) -> Option<String> {
     Some(format!("{kind}-{name}"))
 }
 
-/// A device's last level read awake, which `watch` keeps in a file of
-/// its own per device (`device_file_name`), so a new `watch` (a widget
-/// restarts it on a screen unlock or a settings change) shows it while the
-/// device sleeps, as the one before did. What `carry_over` fills in.
+/// A device's last level read awake, which `watch` and `battery` keep in a
+/// file of its own per device (`device_file_name`), so a new `watch` (a
+/// widget restarts it on a screen unlock or a settings change) or `battery`
+/// shows it while the device sleeps, as the one before did. What `carry_over` fills in.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct LastLevel {
     battery: u8,
@@ -677,16 +727,8 @@ struct LastLevel {
 
 impl LastLevel {
     /// The level kept in `dir` for `key`, as the status it was read in.
-    /// Opened non-blocking, so something other than a file there can't hang
-    /// `watch`.
     fn load(dir: &Path, key: DeviceKey) -> Option<Status> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(dir.join(device_file_name(key)?))
-            .ok()?;
-        let mut text = String::new();
-        io::Read::read_to_string(&mut file, &mut text).ok()?;
+        let text = configure::read_text(&dir.join(device_file_name(key)?)).ok()?;
         let kept: Self = serde_json::from_str(&text).ok()?;
         (kept.battery <= 100).then(|| Status {
             kind: key.0,
@@ -1046,19 +1088,12 @@ fn cmd_watch(interval: Duration, output: Output) -> ExitCode {
     let signal_fd = refresh_signal_fd(&signals);
     configure::notify_if_outdated();
     let mut watch = Watch::new(interval, output.low_threshold);
-    // A sleeping device's last level is kept across restarts for every
-    // format (Waybar too). Only JSON carries `notify_low`: a watch in a
-    // terminal or Waybar, which notifies no one, mustn't use up a widget's
-    // notification.
-    let state = configure::state_dir().ok();
-    watch.level_dir = state.as_ref().map(|d| d.join("last-level"));
-    if output.format == Format::Json {
-        watch.low_dir = state.map(|d| d.join("low-battery"));
-    }
+    (watch.low_dir, watch.level_dir) = state_dirs(output.format);
     let mut refresh = false;
     // The nodes the last pass found, and until when to look for devices
     // again every `ASLEEP_RETRY` since they changed.
     let mut last_nodes: Option<Vec<PathBuf>> = None;
+    let mut last_keys: Vec<DeviceKey> = Vec::new();
     let mut rescan_until = Duration::ZERO;
     loop {
         // Nodes first: one plugged in between the two is caught next pass.
@@ -1079,6 +1114,12 @@ fn cmd_watch(interval: Duration, output: Output) -> ExitCode {
                 (model.map(|m| m.kind), model.map(|m| m.name))
             })
             .collect();
+        // Gone with the same nodes: an Omni receiver that missed its pairing
+        // query, most likely just after a resume. Look again every
+        // `ASLEEP_RETRY` a while, as after a plug, not only an interval later.
+        if last_nodes.as_ref() == Some(&nodes) && last_keys.iter().any(|k| !keys.contains(k)) {
+            rescan_until = now.saturating_add(RESCAN_AFTER_CHANGE);
+        }
         let read = |i: usize| {
             groups.get(i).map_or_else(
                 || Status::empty(State::Disconnected),
@@ -1108,6 +1149,7 @@ fn cmd_watch(interval: Duration, output: Output) -> ExitCode {
             || device::candidate_nodes() != nodes,
         );
         last_nodes = Some(nodes);
+        last_keys = keys;
         match woken {
             Woken::TimedOut => refresh = false,
             Woken::Refresh => refresh = true,
@@ -1277,6 +1319,8 @@ fn main() -> ExitCode {
         selection: Selection::First,
     };
     let mut device_given = false;
+    let mut format_given = false;
+    let mut threshold_given = false;
     let mut interval = Duration::from_secs(60);
     let mut interval_given = false;
     // `Some(None)`: --demo without a model name.
@@ -1323,11 +1367,17 @@ fn main() -> ExitCode {
                 );
             }
             "--dry-run" => dry_run = true,
-            "--json" => output.format = Format::Json,
+            "--json" => {
+                output.format = Format::Json;
+                format_given = true;
+            }
             "--remove" => remove = true,
             "--force" => force = true,
             "--format" => match text(args.next()).as_deref().and_then(Format::parse) {
-                Some(format) => output.format = format,
+                Some(format) => {
+                    output.format = format;
+                    format_given = true;
+                }
                 None => {
                     complain!("--format needs one of: text, json, waybar");
                     return ExitCode::FAILURE;
@@ -1344,7 +1394,10 @@ fn main() -> ExitCode {
                 }
             },
             "--low-threshold" => match text(args.next()).and_then(|v| v.parse::<u8>().ok()) {
-                Some(pct) if pct <= 100 => output.low_threshold = pct,
+                Some(pct) if pct <= 100 => {
+                    output.low_threshold = pct;
+                    threshold_given = true;
+                }
                 _ => {
                     complain!("--low-threshold needs a percentage from 0 to 100");
                     return ExitCode::FAILURE;
@@ -1397,6 +1450,20 @@ fn main() -> ExitCode {
     }
     if device_given && !matches!(command.as_str(), "battery" | "watch") {
         complain!("--device only works with `rogctl battery` and `rogctl watch`");
+        return ExitCode::FAILURE;
+    }
+    // `settings get` takes --json; the other `settings` commands refuse it below.
+    if format_given
+        && !matches!(command.as_str(), "battery" | "watch")
+        && settings_command.is_none()
+    {
+        complain!(
+            "--json and --format only work with `rogctl battery`, `watch` and `settings get`"
+        );
+        return ExitCode::FAILURE;
+    }
+    if threshold_given && !matches!(command.as_str(), "battery" | "watch") {
+        complain!("--low-threshold only works with `rogctl battery` and `rogctl watch`");
         return ExitCode::FAILURE;
     }
     if output.selection == Selection::All && output.format == Format::Waybar {
@@ -1462,6 +1529,16 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_denied_says_what_fixes_it() {
+        let node = Path::new("/dev/hidraw3");
+        let denied = device::QueryError::Io(io::ErrorKind::PermissionDenied.into());
+        assert!(read_error(node, &denied).contains("udev rule"));
+        let other = device::QueryError::Io(io::ErrorKind::BrokenPipe.into());
+        assert!(!read_error(node, &other).contains("udev rule"));
+        assert!(read_error(node, &other).starts_with("/dev/hidraw3: "));
+    }
 
     #[test]
     fn signals_only_a_rogctl_watch() {

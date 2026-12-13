@@ -107,9 +107,10 @@ several models looks and behaves the same on all of them.
   past 100% (shown as `Value::UnknownPercent`) included. That leaves it as the mouse had it, where refusing would
   lock the other setting and a valid stand-in would change it unasked. Whether a row shows
   depends on the model, not the
-  reply, with one exception:
-  lighting, untested on most mice that have it, is left out if its read fails
-  (`Connection::read_settings()`), so the other settings still show.
+  reply, with two exceptions:
+  lighting, untested on most mice that have it, and advanced power saving, captured on the
+  Harpe II Ace only, are left out if their read fails (`Connection::read_settings()`), so
+  the other settings still show and the mouse isn't taken for asleep.
 - **Scales:** settings with a short fixed list (`App::choices()`: polling rates, debounce,
   power-off, warning, brightness) draw as a GearLink-style slider, red up to a ● on the
   value. ←/→ step through exactly that list (`arrows_walk_exactly_the_choices`). Two-way

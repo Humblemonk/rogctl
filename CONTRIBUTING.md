@@ -114,9 +114,10 @@ Luau API.
 
 ## Working on the other widgets
 
-Install the widget from your checkout as described in its readme (linked from
-[Panel widgets](README.md#panel-widgets)), and point its **rogctl command** setting at
-`target/debug/rogctl` to test a local build. Then:
+Install the widget from your checkout with `cargo run -- configure DESKTOP` (`rogctl configure`
+installs the copy built into the rogctl on your `PATH`, not your edits; its readme, linked from
+[Panel widgets](README.md#panel-widgets), has the rest), and point its **rogctl command**
+setting at `/path/to/rogctl/target/debug/rogctl` to test a local build. Then:
 
 - **Waybar**: `pkill -SIGUSR2 waybar` reloads the config.
 - **Quickshell**: Quickshell reloads `.qml` files when they change.

@@ -366,27 +366,41 @@ pub struct Applied {
 }
 
 /// The device `order` puts first among those that answer, reading each in
-/// turn: the first awake, else the first asleep, else the first error. None
-/// with no devices.
+/// turn: the first awake, else the first asleep (an error that means asleep
+/// for its model included, as `rogctl battery` decides), else the first
+/// error. None with no devices.
 pub fn first_answering(
     devices: &[Device],
     order: impl IntoIterator<Item = usize>,
 ) -> Option<(usize, Result<Outcome, QueryError>)> {
-    let mut fallback: Option<(usize, Result<Outcome, QueryError>)> = None;
+    let mut fallback: Option<(u8, usize, Result<Outcome, QueryError>)> = None;
     for i in order {
         let Some(device) = devices.get(i) else {
             continue;
         };
         let outcome = device.read();
-        if matches!(outcome, Ok(Outcome::Awake(..))) {
+        let rank = outcome_rank(&outcome, device.model.wireless);
+        if rank == 0 {
             return Some((i, outcome));
         }
-        // Prefer a sleeping mouse over another node's error.
-        if fallback.as_ref().is_none_or(|(_, f)| f.is_err()) {
-            fallback = Some((i, outcome));
+        // The first of the best kind: a receiver's `FF AA` (asleep) over a
+        // cable's while the mouse is on the receiver.
+        if fallback.as_ref().is_none_or(|(best, ..)| rank < *best) {
+            fallback = Some((rank, i, outcome));
         }
     }
-    fallback
+    fallback.map(|(_, i, outcome)| (i, outcome))
+}
+
+/// How [`first_answering`] ranks a read: 0 awake, 1 asleep (or an error
+/// that means asleep for a `wireless` model), 2 an error.
+fn outcome_rank(outcome: &Result<Outcome, QueryError>, wireless: bool) -> u8 {
+    match outcome {
+        Ok(Outcome::Awake(..)) => 0,
+        Ok(Outcome::Asleep) => 1,
+        Err(e) if e.means_asleep(wireless) => 1,
+        Err(_) => 2,
+    }
 }
 
 /// An open hidraw node, for several exchanges in a row.
@@ -467,11 +481,13 @@ impl Connection {
         for query in protocol::settings_queries(&model.features) {
             let reply = match self.exchange(&query.request(model.report_id)) {
                 Ok(reply) => reply,
-                // Lighting is untested on most mice that have it
+                // Lighting is untested on most mice that have it, and
+                // advanced power saving on all but the Harpe II Ace
                 // (protocol.md): one that won't read leaves its rows out,
-                // not the other settings. G-Helper carries on likewise.
+                // not the other settings, and doesn't make an awake mouse
+                // look asleep. G-Helper carries on likewise.
                 Err(QueryError::Rejected | QueryError::Timeout | QueryError::Empty)
-                    if query == Query::Lighting =>
+                    if matches!(query, Query::Lighting | Query::PowerSaving) =>
                 {
                     continue;
                 }
@@ -620,6 +636,17 @@ mod tests {
             .copied()
     }
 
+    /// A receiver's `FF AA` means the mouse is asleep; a cable's is an error,
+    /// so the receiver's ranks first.
+    #[test]
+    fn asleep_ranks_above_an_error() {
+        let (reading, settings) = crate::app::demo_state(&crate::models::MODELS[0].features);
+        let receiver = outcome_rank(&Err(QueryError::Rejected), true);
+        let cable = outcome_rank(&Err(QueryError::Rejected), false);
+        assert!(receiver < cable);
+        assert_eq!(receiver, outcome_rank(&Ok(Outcome::Asleep), false));
+        assert!(outcome_rank(&Ok(Outcome::Awake(reading, settings)), false) < receiver);
+    }
     #[test]
     fn tells_speednova_mice_apart_by_product_name() {
         let ace = one(0x1ad0, 2, "ROG SPEEDNOVA 8K RECEIVER", &[]).unwrap();

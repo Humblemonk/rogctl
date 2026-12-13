@@ -186,7 +186,9 @@ PluginComponent {
 
     popoutContent: Component {
         PopoutComponent {
-            headerText: root.devices.length === 0 ? root.tr("Not connected") : root.devices.length === 1 ? (root.devices[0].device || root.tr("ASUS devices")) : root.tr("ASUS devices")
+            // The widget's name while waiting or after rogctl failed, as in
+            // GNOME: "Not connected" would be wrong then.
+            headerText: !root.status || root.status.error !== undefined ? root.tr("ASUS Peripheral Battery") : root.devices.length === 0 ? root.tr("Not connected") : root.devices.length === 1 ? (root.devices[0].device || root.tr("ASUS devices")) : root.tr("ASUS devices")
             detailsText: {
                 const s = root.status;
                 if (!s)

@@ -216,6 +216,24 @@ fn model_has(app: &App, key: &str) -> bool {
     lookup(&full, key).is_some()
 }
 
+/// Whether the model's other connection (the Chakram X's cable takes
+/// polling rates its receiver doesn't) takes `text` for `setting`, so a file
+/// exported there is still the user's own.
+fn other_connection_takes(app: &App, setting: Setting, text: &str) -> bool {
+    let Some(model) = app.model else {
+        return false;
+    };
+    crate::models::MODELS
+        .iter()
+        .filter(|m| m.name == model.name && m.features != model.features)
+        .any(|other| {
+            let (reading, settings) = app::demo_state(&other.features);
+            let mut full = App::new(true);
+            full.show(Some(other), Link::Connected, Some(reading), settings);
+            parse_value(&full, setting, text).is_ok()
+        })
+}
+
 /// Whether `key` names a setting some mouse has.
 fn is_known_key(key: &str) -> bool {
     key == ACTIVE_STAGE
@@ -341,10 +359,12 @@ fn parse_value(app: &App, setting: Setting, text: &str) -> Result<Wanted, String
                 .copied()
                 .find(|&v| spellings(v).iter().any(|s| s.eq_ignore_ascii_case(text)))
                 .ok_or_else(|| {
-                    // Only rogctl's choices: the mouse's own is no offer.
+                    // Only rogctl's choices: the mouse's own is no offer,
+                    // nor an effect it knows but doesn't send (Rainbow).
                     let names: Vec<String> = app
                         .named_values(control)
                         .iter()
+                        .filter(|v| !matches!(v, Value::Effect(e) if !Effect::OFFERED.contains(e)))
                         .filter_map(|&v| choice_name(v))
                         .collect();
                     let or_hex = if control == Control::LightingColor {
@@ -613,7 +633,26 @@ fn parse_file(app: &App, path: &str, text: &str) -> Result<(Vec<(Setting, Wanted
                 return Err(format!("{path}: {key} isn't a number or name"));
             }
         };
-        let value = parse_value(app, setting, &text).map_err(|e| format!("{path}: {e}"))?;
+        let value = match parse_value(app, setting, &text) {
+            Ok(value) => value,
+            Err(_) if other_connection_takes(app, setting, &text) => {
+                if skipped.contains(&key) || wanted.iter().any(|&(s, _)| s == setting) {
+                    return Err(format!("{path}: {key} is given twice"));
+                }
+                let keeps = shown(app, setting).unwrap_or_else(|| "its value".to_owned());
+                complain!(
+                    "Skipped: {key} keeps {keeps}, not the file's {text}, which only the {}'s \
+                     other connection takes",
+                    app.model.map_or("", |m| m.name)
+                );
+                skipped.push(key);
+                continue;
+            }
+            Err(e) => return Err(format!("{path}: {e}")),
+        };
+        if skipped.contains(&key) {
+            return Err(format!("{path}: {key} is given twice"));
+        }
         wanted.push((setting, value));
     }
     let wanted = in_order(app, wanted).map_err(|e| format!("{path}: {e}"))?;
@@ -928,6 +967,30 @@ pub fn read_back_holds(before: &App, change: &Change, after: &App) -> bool {
         && changed
             .iter()
             .all(|&setting| shown(after, setting) == shown(&expected, setting))
+}
+
+/// What `after`, the mouse read back connected after `change`, shows for a
+/// setting the change should have altered but doesn't hold, as "Label reads
+/// back value". None when every such setting it reports holds the change.
+/// The settings screen's counterpart to `apply_all()`'s check: an encoding
+/// rogctl has wrong for a mouse shows up here.
+pub fn read_back_differs(before: &App, change: &Change, after: &App) -> Option<String> {
+    if after.link != Link::Connected {
+        return None;
+    }
+    let mut expected = before.clone();
+    expected.simulate(change);
+    settings_of(&expected).into_iter().find_map(|(setting, _)| {
+        let wanted = shown(&expected, setting);
+        let now = shown(after, setting)?;
+        (wanted != shown(before, setting) && wanted.as_deref() != Some(now.as_str())).then(|| {
+            let label = match setting {
+                Setting::Control(control) => control.label(),
+                Setting::ActiveStage => "Active DPI stage".to_owned(),
+            };
+            format!("{label} reads back {now}")
+        })
+    })
 }
 
 /// `done` says what was changed; `asleep_after`, that the read-back after
@@ -1329,6 +1392,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The Chakram X's cable takes 2000 to 8000 Hz, its receiver up to
+    /// 1000: a file exported on one is still imported on the other.
+    #[test]
+    fn import_skips_what_only_the_other_connection_takes() {
+        let app = demo("ROG Chakram X");
+        assert!(app.model.is_some_and(|m| m.wireless));
+        let file = |settings: &str| {
+            format!(r#"{{"version":1,"model":"ROG Chakram X","settings":{{{settings}}}}}"#)
+        };
+        let (list, skipped) = parse_file(&app, "f", &file(r#""polling-rate":4000"#)).unwrap();
+        assert!(list.is_empty() && skipped);
+        assert!(parse_file(&app, "f", &file(r#""polling-rate":3"#)).is_err());
+        assert!(
+            parse_file(
+                &app,
+                "f",
+                &file(r#""polling-rate":4000,"polling-rate":500"#)
+            )
+            .unwrap_err()
+            .contains("given twice")
+        );
+        let twice = file(r#""polling-rate":4000,"polling-rate":8000"#);
+        assert!(
+            parse_file(&app, "f", &twice)
+                .unwrap_err()
+                .contains("given twice")
+        );
+        let harpe = demo(app::DEMO_MODEL);
+        let harpe_file =
+            r#"{"version":1,"model":"ROG Harpe II Ace","settings":{"polling-rate":3}}"#;
+        assert!(parse_file(&harpe, "f", harpe_file).is_err());
     }
 
     #[test]
@@ -1816,6 +1912,32 @@ mod tests {
         assert!(!read_back_holds(&before, &unchanged, &before));
         after.link = Link::Asleep;
         assert!(!read_back_holds(&before, &change, &after));
+    }
+
+    #[test]
+    fn a_refused_effect_lists_only_what_rogctl_sends() {
+        let app = demo("ROG Harpe II Ace");
+        let Err(e) = value(&app, "effect", "foo") else {
+            panic!("foo is no effect");
+        };
+        assert!(e.contains("static") && !e.contains("rainbow"), "{e}");
+    }
+
+    #[test]
+    fn read_back_differs_names_what_the_mouse_kept() {
+        let before = demo("ROG Harpe II Ace");
+        let change = Change::MotionSync(before.settings.motion_sync != Some(true));
+        let mut after = before.clone();
+        let label = Control::MotionSync.label();
+        assert!(
+            read_back_differs(&before, &change, &after)
+                .is_some_and(|text| text.starts_with(&format!("{label} reads back")))
+        );
+        after.simulate(&change);
+        assert_eq!(read_back_differs(&before, &change, &after), None);
+        let mut asleep = before.clone();
+        asleep.link = Link::Asleep;
+        assert_eq!(read_back_differs(&before, &change, &asleep), None);
     }
 
     /// Another setting read back differently (the DPI button pressed since

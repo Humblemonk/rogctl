@@ -4,7 +4,8 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -306,7 +307,12 @@ fn is_outdated(desktop: Desktop) -> Result<bool> {
     match desktop {
         Desktop::Noctalia => noctalia()?.is_outdated(),
         Desktop::Waybar => Ok(false),
-        Desktop::Quickshell => quickshell()?.is_outdated(),
+        // Updating needs its shell.qml, so without one there's nothing to
+        // suggest: `--remove` still works.
+        Desktop::Quickshell => {
+            let quickshell = quickshell()?;
+            Ok(quickshell.dir.join("shell.qml").is_file() && quickshell.is_outdated()?)
+        }
         Desktop::Dms => dms()?.is_outdated(),
         Desktop::Kde => Ok(package_outdated(&kde_dir()?, &KDE, "/KPlugin/Version")),
         Desktop::Gnome => Ok(package_outdated(&gnome_dir()?, &GNOME, "/version-name")),
@@ -333,7 +339,7 @@ fn package_outdated(dir: &Path, bundle: &Bundle, pointer: &str) -> bool {
     if !differs(dir, bundle) {
         return false;
     }
-    let version = fs::read(dir.join("metadata.json"))
+    let version = read_file(&dir.join("metadata.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .and_then(|json| json.pointer(pointer)?.as_str().map(str::to_owned));
@@ -366,7 +372,7 @@ fn differs(dir: &Path, bundle: &Bundle) -> bool {
         && bundle
             .files
             .iter()
-            .any(|f| fs::read(dir.join(f.path)).ok().as_deref() != Some(f.contents))
+            .any(|f| read_file(&dir.join(f.path)).ok().as_deref() != Some(f.contents))
 }
 
 /// Once per rogctl version, tells the user in a desktop notification which
@@ -379,7 +385,7 @@ pub fn notify_if_outdated() {
         return;
     };
     let version = env!("CARGO_PKG_VERSION");
-    if fs::read_to_string(&marker).is_ok_and(|v| v.trim() == version) {
+    if read_text(&marker).is_ok_and(|v| v.trim() == version) {
         return;
     }
     // Without the marker, every `battery` poll would notify again.
@@ -513,18 +519,11 @@ fn print_waybar_module() {
 
 /// Quickshell has no plugin directory: the files go next to the user's
 /// `shell.qml`, among their own files.
+/// Removing and the listing go by the record, so they still work once the
+/// user's `shell.qml` is gone; only installing needs it.
 fn quickshell() -> Result<Copied> {
-    let dir = config_home()?.join("quickshell");
-    if !dir.join("shell.qml").is_file() {
-        return Err(format!(
-            "there's no shell.qml in {}. If your config is elsewhere, copy RogMouse.qml, \
-             RogMouseSettings.qml and RogMouseWidget.qml from \
-             https://github.com/humblemonk/rogctl/tree/main/quickshell next to its shell.qml",
-            dir.display()
-        ));
-    }
     Ok(Copied {
-        dir,
+        dir: config_home()?.join("quickshell"),
         own_dir: false,
         bundle: &QUICKSHELL,
         record: record_path(Desktop::Quickshell)?,
@@ -533,6 +532,15 @@ fn quickshell() -> Result<Copied> {
 
 fn install_quickshell(force: bool) -> Result<()> {
     let quickshell = quickshell()?;
+    let dir = &quickshell.dir;
+    if !dir.join("shell.qml").is_file() {
+        return Err(format!(
+            "there's no shell.qml in {}. If your config is elsewhere, copy RogMouse.qml, \
+             RogMouseSettings.qml and RogMouseWidget.qml from \
+             https://github.com/humblemonk/rogctl/tree/main/quickshell next to its shell.qml",
+            dir.display()
+        ));
+    }
     let written = quickshell.install(force).map_err(|e| {
         // Before 2.6.0 the settings were at the top of RogMouse.qml, so an
         // edited one most likely holds them, and --force overwrites it.
@@ -795,7 +803,15 @@ fn write_creating_dirs(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    fs::write(path, contents)
+    // Non-blocking, as `read_file()`: a FIFO there with no reader is an
+    // error, not a hang.
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?
+        .write_all(contents.as_ref())
 }
 
 /// A widget rogctl copies into place itself, rather than handing it to the
@@ -1086,7 +1102,7 @@ impl Copied {
     /// checksums of what rogctl may have written there.
     fn find(&self, path: &str, ours: &[Option<u64>]) -> Result<Found> {
         let full = self.dir.join(path);
-        match fs::read(&full) {
+        match read_file(&full) {
             Ok(bytes) if ours.contains(&Some(checksum(&bytes))) => Ok(Found::Ours),
             Ok(_) => Ok(Found::Edited),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Found::Missing),
@@ -1148,7 +1164,7 @@ impl Copied {
     }
 
     fn read_record_text(&self) -> Result<Option<String>> {
-        match fs::read_to_string(&self.record) {
+        match read_text(&self.record) {
             Ok(text) => Ok(Some(text)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("{}: {e}", self.record.display())),
@@ -1196,6 +1212,30 @@ fn parse_record(text: &str) -> Vec<Entry> {
             plain.then(|| (path.to_owned(), sum))
         })
         .collect()
+}
+
+/// The most `read_file()` reads: more than any widget or state file holds.
+const READ_LIMIT: u64 = 1 << 20;
+
+/// A file's contents, up to `READ_LIMIT`. Opened non-blocking and refused if
+/// it isn't a regular file, so a FIFO or a device in its place can't hang
+/// `battery` or `watch`, which read these before their first line.
+pub fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(READ_LIMIT).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// [`read_file()`] as text.
+pub fn read_text(path: &Path) -> io::Result<String> {
+    String::from_utf8(read_file(path)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// `$XDG_STATE_HOME/rogctl`, or `~/.local/state/rogctl`.
@@ -1295,6 +1335,22 @@ mod tests {
                 found.push(relative.to_str().unwrap().to_owned());
             }
         }
+    }
+
+    /// A FIFO where a state file goes, with no one at its other end, would
+    /// block a plain open: `battery` and `watch` read and write these before
+    /// their first line.
+    #[test]
+    fn a_fifo_in_place_of_a_file_does_not_hang() {
+        let dir = TempDir::new().unwrap();
+        let fifo = dir.0.join("notified");
+        let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(fifo.as_os_str()))
+            .unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        assert!(read_file(&fifo).is_err());
+        assert!(read_text(&fifo).is_err());
+        assert!(write_creating_dirs(&fifo, "x").is_err());
     }
 
     /// A file added to a widget must be added to its bundle too.

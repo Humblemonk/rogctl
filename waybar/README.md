@@ -16,7 +16,7 @@ and a Nerd Font for the icons.
 
 Change `--interval` (seconds between reads) and `--low-threshold` (percent) in each `exec`
 line. `--device` picks the device a module shows. If Waybar can't find rogctl, put its full path there, such as
-`/home/you/.cargo/bin/rogctl`.
+`/home/you/.local/bin/rogctl`; `rogctl configure waybar` prints it.
 
 ## Styling
 
