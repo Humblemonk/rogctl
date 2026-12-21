@@ -36,6 +36,26 @@ each widget is a thin frontend over its JSON output. Prefer the simple, obvious 
 | `udev/70-rogctl.rules` | Grants the logged-in user hidraw access to the one interface rogctl uses per device |
 | `README.md`, `docs/cli.md`, `docs/CHANGELOG.md` | User docs; `docs/cli.md` has the commands, exit codes and JSON fields |
 
+## Boundaries
+
+- **Never change the user's mouse without being asked for that exact change.** Settings
+  changes (`51 …` and `50 …` packets) persist on the device. Reads (`12 …`, `01 A0`) are
+  fine. `rogctl settings` against the real mouse only reads until Enter or Space is pressed
+  or a selected row is clicked, so an agent driving it may send navigation keys and `q` but
+  never Enter, Space or mouse clicks. Agents may run `rogctl settings get`, `export` and
+  `set`/`import` with `--dry-run` against the real mouse, but never `set` or `import`
+  without it. Test changes with `--demo` and unit tests.
+- **Don't change the user's system without asking first.** This includes `cargo install`,
+  anything that downloads a Rust toolchain (`rustup`, `cargo +1.88 …`), `rogctl configure`
+  (except against a scratch `HOME`, as `widgets.md` explains),
+  `noctalia msg plugins enable|disable`, editing anything under `~/.config/noctalia` or
+  `~/.local/state/noctalia`, installing udev rules, installing or enabling any of the other
+  widgets (`kpackagetool6`, `gnome-extensions`, DMS plugin links, Waybar or Quickshell config
+  edits), installing a desktop or shell to test with, and anything needing `sudo`. Building
+  and running from `target/` inside the repository is fine.
+- Don't commit, push or publish a release or package unless asked. Public repository:
+  <https://github.com/humblemonk/rogctl>, branch `main`.
+
 ## Commands
 
 Run all of these before calling a change done; each must pass cleanly:
@@ -177,23 +197,3 @@ Don't fix a P2 or P3 without asking.
   - `medium`: a P1 risk (reply parsing, battery or settings display, JSON fields, exit
     codes, the rest of a widget).
   - `low`: anything else someone asks to have reviewed.
-
-## Boundaries
-
-- **Never change the user's mouse without being asked for that exact change.** Settings
-  changes (`51 …` and `50 …` packets) persist on the device. Reads (`12 …`, `01 A0`) are
-  fine. `rogctl settings` against the real mouse only reads until Enter or Space is pressed
-  or a selected row is clicked, so an agent driving it may send navigation keys and `q` but
-  never Enter, Space or mouse clicks. Agents may run `rogctl settings get`, `export` and
-  `set`/`import` with `--dry-run` against the real mouse, but never `set` or `import`
-  without it. Test changes with `--demo` and unit tests.
-- **Don't change the user's system without asking first.** This includes `cargo install`,
-  anything that downloads a Rust toolchain (`rustup`, `cargo +1.88 …`), `rogctl configure`
-  (except against a scratch `HOME`, as `widgets.md` explains),
-  `noctalia msg plugins enable|disable`, editing anything under `~/.config/noctalia` or
-  `~/.local/state/noctalia`, installing udev rules, installing or enabling any of the other
-  widgets (`kpackagetool6`, `gnome-extensions`, DMS plugin links, Waybar or Quickshell config
-  edits), installing a desktop or shell to test with, and anything needing `sudo`. Building
-  and running from `target/` inside the repository is fine.
-- Don't commit, push or publish a release or package unless asked. Public repository:
-  <https://github.com/humblemonk/rogctl>, branch `main`.
