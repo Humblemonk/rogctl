@@ -2,13 +2,16 @@
 //! changes a mouse's settings on Enter, Space or a click.
 
 use std::io::{self, IsTerminal, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyCode,
+    KeyEventKind,
 };
 use ratatui::crossterm::{Command, ExecutableCommand};
 use ratatui::layout::Size;
@@ -24,6 +27,10 @@ use crate::ui::{self, ColorMode};
 const TICK: Duration = Duration::from_millis(250);
 /// How often to look for an unplugged or replugged mouse.
 const PRESENCE_CHECK: Duration = Duration::from_secs(2);
+/// How long the input must be quiet, once the start of what's being typed was
+/// dropped, before keys count again: longer than between two typed digits, so
+/// a number is dropped whole.
+const TYPING_PAUSE: Duration = Duration::from_millis(500);
 /// How often to read the battery for the header, and the active DPI stage,
 /// while the mouse is connected, so a cable being plugged in shows as charging
 /// and a press of the mouse's DPI button shows too.
@@ -61,10 +68,11 @@ pub fn run(demo: Option<Option<String>>) -> ExitCode {
     // From here on a SIGTERM, SIGHUP or SIGINT waits for the event loop,
     // which leaves the terminal as it found it.
     let exit_signals = block_exit_signals();
+    unblock_stdin();
     let mut terminal = match ratatui::try_init() {
         Ok(terminal) => terminal,
         Err(e) => {
-            ratatui::restore();
+            let _ = ratatui::try_restore();
             complain!("rogctl settings couldn't set up the terminal: {e}");
             return ExitCode::FAILURE;
         }
@@ -83,8 +91,17 @@ pub fn run(demo: Option<Option<String>>) -> ExitCode {
         .execute(EnableClickCapture)
         .and_then(|out| out.execute(EnableBracketedPaste))
         .and_then(|_| event_loop(&mut terminal, &mut app, &mut session, &exit_signals));
+    // Whatever failed on a closed terminal, a draw say, it ended as SIGHUP
+    // does. ratatui's `restore()` and dropping its terminal print an error to
+    // stderr when they fail, which panics where that's the closed terminal.
+    let result = if poll_tty(Duration::ZERO) == Tty::HungUp {
+        std::mem::forget(terminal);
+        Ok(Some(libc::SIGHUP))
+    } else {
+        result
+    };
     release_input();
-    ratatui::restore();
+    let _ = ratatui::try_restore();
     match result {
         Ok(None) => ExitCode::SUCCESS,
         // As a shell reports a process the signal ended.
@@ -145,6 +162,132 @@ fn pending_signal(set: &libc::sigset_t) -> Option<libc::c_int> {
     (got > 0).then_some(got)
 }
 
+/// Makes reads of stdin return at once when there's nothing to read. crossterm
+/// reads until it has a whole event, so half of one (Alt+[, a paste cut off)
+/// would hold the loop in that read, deaf to `exit_signals`. The terminal is
+/// opened again for it, as the shell shares the stdin it gave rogctl. Best
+/// effort: a terminal of another user (`su`) can't be opened, and works as is.
+fn unblock_stdin() {
+    let terminal = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open("/proc/self/fd/0");
+    if let Ok(terminal) = terminal {
+        // SAFETY: both are open file descriptors; stdin takes over the new one.
+        unsafe { libc::dup2(terminal.as_raw_fd(), libc::STDIN_FILENO) };
+    }
+}
+
+/// The terminal, as `poll` finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tty {
+    Quiet,
+    /// There's input to read.
+    Readable,
+    /// Its window was closed, or its SSH connection dropped.
+    HungUp,
+}
+
+/// Waits up to `wait` for input on the terminal: stdin, which `run()` checks
+/// is one.
+fn poll_tty(wait: Duration) -> Tty {
+    let mut tty = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = libc::c_int::try_from(wait.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: `tty` is a valid pollfd for the whole call.
+    let ready = unsafe { libc::poll(&mut tty, 1, millis) };
+    if ready <= 0 {
+        // Nothing came, or a signal (a resize) ended the wait.
+        Tty::Quiet
+    } else if tty.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        Tty::HungUp
+    } else {
+        Tty::Readable
+    }
+}
+
+/// Has the kernel report the terminal's unread input to crossterm again, by
+/// setting the terminal's attributes to what they are.
+fn report_input_again() {
+    // SAFETY: termios is plain old data, filled by `tcgetattr` before it's
+    // used; both calls get a valid pointer to it.
+    unsafe {
+        let mut attributes: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(libc::STDIN_FILENO, &mut attributes) == 0 {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &attributes);
+        }
+    }
+}
+
+/// What `wait_for_input` found.
+enum Input {
+    /// `event::read()` has an event.
+    Ready,
+    Nothing,
+    HungUp,
+}
+
+/// Whether `event::read()` has an event, without waiting. If the terminal
+/// hangs up between `poll_tty()` and here, crossterm reads it over and over and
+/// never returns: SIGPROF then ends rogctl after a second of CPU time (time
+/// suspended doesn't count). Nothing is lost, as the terminal is gone.
+fn crossterm_has_event() -> io::Result<bool> {
+    limit_cpu(1);
+    let ready = event::poll(Duration::ZERO);
+    limit_cpu(0);
+    ready
+}
+
+/// Has SIGPROF end rogctl once it used `seconds` more of CPU time; 0 calls it
+/// off.
+fn limit_cpu(seconds: libc::time_t) {
+    let zero = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let limit = libc::itimerval {
+        it_interval: zero,
+        it_value: libc::timeval {
+            tv_sec: seconds,
+            tv_usec: 0,
+        },
+    };
+    // SAFETY: `limit` is valid for the call, and the old timer isn't asked for.
+    unsafe { libc::setitimer(libc::ITIMER_PROF, &limit, std::ptr::null_mut()) };
+}
+
+/// `event::poll()` without two faults of crossterm's own wait, so the waiting
+/// is done here. On a terminal that hung up it reads over and over and never
+/// returns, so `exit_signals` would never be looked at. And it's told of new
+/// input once but reads only 1 KB of it: the rest (keys held down while the
+/// loop waited on the mouse) would sit there until another key came.
+fn wait_for_input(wait: Duration) -> io::Result<Input> {
+    // What crossterm has already read first: it isn't on the terminal.
+    for wait in [Duration::ZERO, wait] {
+        if poll_tty(wait) == Tty::HungUp {
+            return Ok(Input::HungUp);
+        }
+        if crossterm_has_event()? {
+            return Ok(Input::Ready);
+        }
+        // Still input, and crossterm wasn't told: tell it.
+        match poll_tty(Duration::ZERO) {
+            Tty::Quiet => {}
+            Tty::HungUp => return Ok(Input::HungUp),
+            Tty::Readable => {
+                report_input_again();
+                if crossterm_has_event()? {
+                    return Ok(Input::Ready);
+                }
+            }
+        }
+    }
+    Ok(Input::Nothing)
+}
+
 /// Runs until `q` or Ctrl+C (None) or one of `exit_signals` (Some, the
 /// signal).
 fn event_loop(
@@ -157,19 +300,53 @@ fn event_loop(
     // Keys typed while the mice were first read (an extra Enter after the
     // command, say) were typed at no screen at all.
     let mut waited = !app.demo;
+    // Set while the rest of a burst of input is dropped: its start was
+    // garbled by an Esc, or typed at a screen that's gone.
+    let mut drop_until: Option<Instant> = None;
+    let mut after_esc = false;
     loop {
-        if waited {
-            discard_input()?;
+        if waited && discard_input()? {
+            drop_until = Some(Instant::now() + TYPING_PAUSE);
         }
         let (size, hits) = draw(terminal, app, colors)?;
-        let ready = event::poll(TICK)?;
+        let wait = drop_until.map_or(TICK, |until| {
+            until.saturating_duration_since(Instant::now())
+        });
+        let input = wait_for_input(wait)?;
         // Before acting on a key, so nothing is sent on the way out.
         if let Some(signal) = pending_signal(exit_signals) {
             return Ok(Some(signal));
         }
         waited = false;
-        if ready {
-            let event = event::read()?;
+        let event = match input {
+            Input::Ready => {
+                let event = event::read()?;
+                if drop_until.is_some() && !is_ctrl_c(&event) {
+                    // `q` is dropped, as a paste may hold one, but doesn't
+                    // put the end off: pressed again and again, it quits.
+                    if !is_key(&event, KeyCode::Char('q')) {
+                        drop_until = Some(Instant::now() + TYPING_PAUSE);
+                    }
+                    None
+                } else {
+                    Some(event)
+                }
+            }
+            Input::Nothing => {
+                // Half a character ends a wait early.
+                drop_until = drop_until.filter(|until| Instant::now() < *until);
+                None
+            }
+            Input::HungUp => return Ok(Some(libc::SIGHUP)),
+        };
+        if let Some(event) = event {
+            // Keys do nothing on the too-small notice, so the rest of a number
+            // begun there mustn't count once the terminal is enlarged.
+            let unseen = hits.is_none() && matches!(event, Event::Key(_));
+            if garbled_by_esc(&event, after_esc)? || unseen {
+                drop_until = Some(Instant::now() + TYPING_PAUSE);
+            }
+            after_esc = is_key(&event, KeyCode::Esc);
             // Every event acts on the screen as drawn, the one the user saw,
             // even if a resize comes next. A click's position is only good
             // on that screen, so it's dropped once the terminal was resized.
@@ -182,9 +359,44 @@ fn event_loop(
             return Ok(None);
         }
         if !app.demo {
-            waited |= session.tick(app);
+            let editing = app.edit.is_some();
+            if session.tick(app) {
+                waited = true;
+                if editing {
+                    // The edit went with the screen: a digit or Enter on its
+                    // way was meant for it.
+                    drop_until = Some(Instant::now() + TYPING_PAUSE);
+                }
+            }
         }
     }
+}
+
+/// Whether `event` is an Esc that more input was read together with, or, right
+/// after an Esc, the `[` or `O` of a sequence whose own Esc that was. They are
+/// garbled: a key becomes Alt+key, and PgUp, a click or a paste turns into
+/// typed characters. Acting on what follows could apply a value or a row the
+/// user never saw, so it's dropped. A key typed after the Esc was read is fine.
+fn garbled_by_esc(event: &Event, after_esc: bool) -> io::Result<bool> {
+    Ok(match event {
+        Event::Key(key) if key.code == KeyCode::Esc => {
+            matches!(wait_for_input(Duration::ZERO)?, Input::Ready)
+        }
+        Event::Key(key) => {
+            app::is_esc(key.code, key.modifiers)
+                || (after_esc && matches!(key.code, KeyCode::Char('[' | 'O')))
+        }
+        // Only a key can be an Esc.
+        _ => false,
+    })
+}
+
+fn is_key(event: &Event, code: KeyCode) -> bool {
+    matches!(event, Event::Key(key) if key.code == code)
+}
+
+fn is_ctrl_c(event: &Event) -> bool {
+    matches!(event, Event::Key(key) if app::is_ctrl_c(key.code, key.modifiers))
 }
 
 /// Drops the input that came in while the loop waited on the mouse and the
@@ -194,11 +406,16 @@ fn event_loop(
 /// a key after Tab would act on the next mouse before it's shown. The user
 /// sees nothing happen and presses again. A resize is dropped too, which
 /// does no harm: every draw fits the terminal's size at the time.
-fn discard_input() -> io::Result<()> {
-    while event::poll(Duration::ZERO)? {
-        event::read()?;
+///
+/// True if a key was dropped: the rest of what was being typed must go too, or
+/// `1600` typed as the wait ends would set 600.
+fn discard_input() -> io::Result<bool> {
+    let mut keys = false;
+    // On a terminal that hung up, the next wait says so.
+    while matches!(wait_for_input(Duration::ZERO)?, Input::Ready) {
+        keys |= matches!(event::read()?, Event::Key(_));
     }
-    Ok(())
+    Ok(keys)
 }
 
 /// What `event` asks for on the screen as drawn: `hits` is None on the
@@ -505,7 +722,7 @@ mod tests {
     use crate::protocol;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    use ratatui::crossterm::event::KeyEvent;
 
     fn demo() -> App {
         let model = app::demo_model(None).unwrap();

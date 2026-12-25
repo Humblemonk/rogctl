@@ -466,17 +466,18 @@ fn install_noctalia(force: bool) -> Result<()> {
     noctalia.install(force)?;
     say!("Copied the plugin to {}", noctalia.dir.display());
     run_tool(Command::new("noctalia").args(["msg", "plugins", "enable", NOCTALIA_ID]))?;
+    if previous != Previous::Nothing {
+        // Settings in plugin.toml only load with the config. For this version
+        // too: the last run may have copied it, then failed here.
+        run_tool(Command::new("noctalia").args(["msg", "config-reload"]))?;
+    }
     match previous {
         Previous::Nothing => say!("Now add {WIDGET_NAME} from the bar's Add-widget picker."),
         Previous::ThisVersion => say!(
             "Reinstalled the {WIDGET_NAME} plugin. If it isn't in your bar, add it from the \
              bar's Add-widget picker."
         ),
-        Previous::Other => {
-            // Settings in plugin.toml only load with the config.
-            run_tool(Command::new("noctalia").args(["msg", "config-reload"]))?;
-            say!("Updated the {WIDGET_NAME} plugin.");
-        }
+        Previous::Other => say!("Updated the {WIDGET_NAME} plugin."),
     }
     Ok(())
 }
@@ -486,15 +487,19 @@ fn remove_noctalia(force: bool) -> Result<()> {
     if !exists(&noctalia.dir)? {
         return not_installed(Desktop::Noctalia);
     }
-    // Before disabling it, so a refusal leaves the plugin as it was.
-    noctalia.removable(force)?;
+    // Before disabling it, so a refusal leaves the plugin as it was. With
+    // nothing of rogctl's there (only files the user added), `remove()` says so.
+    let installed = !noctalia.removable(force)?.is_empty();
     // Noctalia may not be running; the files go either way.
-    if let Err(e) =
-        run_tool(Command::new("noctalia").args(["msg", "plugins", "disable", NOCTALIA_ID]))
+    if installed
+        && let Err(e) =
+            run_tool(Command::new("noctalia").args(["msg", "plugins", "disable", NOCTALIA_ID]))
     {
         complain!("{e}; removing the plugin anyway");
     }
-    noctalia.remove(force)?;
+    if !noctalia.remove(force)? {
+        return not_installed(Desktop::Noctalia);
+    }
     say!("Removed the plugin from {}", noctalia.dir.display());
     Ok(())
 }
@@ -617,8 +622,9 @@ fn install_dms(force: bool) -> Result<()> {
             say!("Now enable {WIDGET_NAME} in Settings → Plugins, then add it to the bar.")
         }
         Previous::ThisVersion => say!(
-            "Reinstalled the {WIDGET_NAME} plugin. If it isn't in your bar, enable it in \
-             Settings → Plugins, then add it to the bar."
+            "Reinstalled the {WIDGET_NAME} plugin. If it's enabled, load this version with \
+             `dms ipc plugin-scan reload {DMS_ID}`, or restart DankMaterialShell. If it isn't \
+             in your bar, enable it in Settings → Plugins, then add it to the bar."
         ),
         // Not reloaded here: reloading a disabled plugin would start it.
         Previous::Other => say!(

@@ -61,7 +61,8 @@ paths:
   nothing more is sent; if the read-back shows the change anyway, the message says the mouse didn't confirm
   it and it wasn't saved, not that no change was made.
 - `ratatui::try_init()` installs a panic hook that restores the terminal (release builds
-  abort on panic); always pair it with `ratatui::restore()`, after `release_input()`, which
+  abort on panic); always pair it with `ratatui::try_restore()` (`restore()` prints its error,
+  which panics when stderr is a closed terminal), after `release_input()`, which
   turns off mouse capture and bracketed paste (the TUI's own hook does that too). Once the
   terminal is up, nothing prints: messages go to the status line through `App::ok()` and
   `App::error()`.
@@ -71,6 +72,12 @@ paths:
 - SIGTERM, SIGHUP and SIGINT are blocked (`block_exit_signals()`) and checked after each
   wait for input, before an event is acted on, so the loop ends, restores the terminal and
   exits with 128 + the signal, sending nothing on the way out.
+- Wait for input only with `wait_for_input()`, never `event::poll()` with a timeout: on a
+  closed terminal crossterm's wait never returns, and it leaves whatever is past the first
+  1 KB of input unread. A closed terminal ends the loop as SIGHUP does. stdin is reopened
+  non-blocking (`unblock_stdin()`), or half a sequence would hold crossterm in its read. If
+  the terminal closes just as crossterm looks, SIGPROF ends rogctl after a second of CPU time
+  (`crossterm_has_event()`).
 
 ## Same UI for every mouse
 
@@ -92,6 +99,16 @@ several models looks and behaves the same on all of them.
   focused; focus on a row that locks moves to the next row that can take it (else the one
   before) and goes back once it unlocks (`App::focused()`). Never leave a row visible and
   focusable but inert.
+- **Ctrl:** Ctrl+letter is never the letter's key (`App::handle_key()`), but Ctrl+H is
+  Backspace, as some terminals send it. Ctrl+C quits.
+- **Alt:** a terminal sends Alt+key as Esc then the key, so Esc and a key that arrive together
+  look the same. Both are Esc (`app::is_esc()`): Esc then a quick Enter must never apply the
+  edit Esc cancels. Esc with a longer sequence (PgUp, a click, a paste) comes as Esc and the
+  sequence's characters. So once something was read together with an Esc, or a sequence was cut
+  right behind its own (`garbled_by_esc()`), the loop drops everything but Ctrl+C until the input has been quiet for half a second
+  (`TYPING_PAUSE`); dropping only the garbled key, or for less than the gap between two typed
+  digits, would turn a quick Esc `1600` Enter into 600. A key that comes after the Esc was
+  read counts, however soon.
 - **Arrows:** the focused row's text value has ◀ and ▶ only for the ways ←/→ can still go
   (`App::can_step()`), grey before an edit and red during one; none on scales or while DPI
   digits are typed. The ◀ sits in the label's last two columns and DPI values keep a slot
@@ -129,7 +146,10 @@ several models looks and behaves the same on all of them.
   of sight. Each event acts on the screen as last drawn, the one the user saw; a click that
   comes with a resize is dropped, and so is all input that came in while the loop waited
   on the mouse and the screen was replaced (a change, `r`, Tab, a reload, the first read, a
-  poll that found the mouse asleep or failed): `discard_input()` before the next draw. A
+  poll that found the mouse asleep or failed): `discard_input()` before the next draw. If a
+  key was among it, or a reload dropped an edit, the rest of what's being typed is dropped
+  too, until a `TYPING_PAUSE`: `1600` typed as the wait ends would otherwise set 600. So is
+  what follows a key pressed on the too-small notice. A
   reload drops a pending edit but keeps the focus, so a queued Enter would otherwise apply
   something else (make a stage active rather than set its DPI). A poll that keeps the
   screen keeps the keys typed during it, or a digit typed then would be lost from the DPI

@@ -36,8 +36,17 @@ DENIAL = {
 }
 
 
+# A word, whose quoted or inner `#` is literal; a continued line; or a comment,
+# the only one not kept (group 1). After `)` a `#` may be literal, as in `$(x)#`.
+UNIT = r"""\\[^\n]|'[^']*'|"(?:\\.|[^"\\])*"|[^\s;&|()<>'"\\#]"""
+COMMENT = re.compile(rf"((?:{UNIT})(?:{UNIT}|\#|\\\n)*|\\\n)|(?<!\))\#[^\n]*", re.DOTALL)
+
+
 def simple_commands(command: str) -> list[list[str]]:
     """Split a shell command line into the words of each command in it."""
+    # Comments first: `# not --dry-run` is no flag, and a comment that ends in
+    # a backslash doesn't continue onto the next line.
+    command = COMMENT.sub(lambda match: match[1] or "", command)
     # A continued line is one command, and the `&` of `2>&1` separates nothing.
     command = re.sub(r"\d*[<>]&\d*-?", " ", command.replace("\\\n", " "))
     lexer = shlex.shlex(command, posix=True, punctuation_chars=SEPARATORS)

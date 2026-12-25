@@ -128,7 +128,10 @@ when a change depends on their runtime behaviour.
   `refresh`. Test with `dms ipc plugin-scan reload rogMouseBattery`.
 - **KDE Plasma 6**: `plasmoidviewer -a kde/rog-mouse-battery` (from `plasma-sdk`) runs it
   without a panel. Notifications use the generic `plasma_workspace`/`notification` event,
-  since a QML-only package can't install a `.notifyrc`.
+  since a QML-only package can't install a `.notifyrc`. Every widget in plasmashell shares one
+  `executable` engine, which runs a command two of them ask for at once only once and gives
+  both the output, `notify_low` included, so each widget's command ends in a comment of its
+  own (read in KDE's source, not run).
 - **GNOME**: every main-loop source and subprocess must be removed in `disable()`, or they
   leak each time the screen locks. The review guidelines
   (<https://gjs.guide/extensions/review-guidelines/review-guidelines.html>) are a good

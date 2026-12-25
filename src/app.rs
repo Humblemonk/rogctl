@@ -525,6 +525,19 @@ impl App {
             self.quit = true;
             return None;
         }
+        let code = if is_esc(code, mods) {
+            KeyCode::Esc
+        } else {
+            code
+        };
+        // Ctrl+letter arrives as the letter with Ctrl held. It isn't that
+        // letter's key: Ctrl+L, to redraw, would step a value. Ctrl+H is what
+        // some terminals send for Backspace.
+        let code = match code {
+            KeyCode::Char('h') if mods.contains(KeyModifiers::CONTROL) => KeyCode::Backspace,
+            KeyCode::Char(_) if mods.contains(KeyModifiers::CONTROL) => return None,
+            other => other,
+        };
         if self.help {
             // Help stays keyboard-only and swallows keys until closed.
             if matches!(code, KeyCode::Char('?' | 'q') | KeyCode::Esc) {
@@ -571,7 +584,8 @@ impl App {
     /// (q, Ctrl+C): nothing may change what can't be seen, so a pending edit
     /// waits, unapplied, for the terminal to grow.
     pub fn handle_key_too_small(&mut self, code: KeyCode, mods: KeyModifiers) {
-        self.quit |= code == KeyCode::Char('q') || is_ctrl_c(code, mods);
+        let q = code == KeyCode::Char('q') && !mods.contains(KeyModifiers::CONTROL);
+        self.quit |= q || is_ctrl_c(code, mods);
     }
 
     /// Only Enter's path writes. A click selects a row, then applies like
@@ -1060,10 +1074,16 @@ fn step(f: &Features, control: Control, current: Value, dir: i8, big: bool) -> V
             } else {
                 d.saturating_sub(by)
             };
-            // Down to a multiple of the step, which `App::change()` asks for,
-            // should another program have set one between.
+            // To a multiple of the step, which `App::change()` asks for,
+            // should another program have set one between: the nearest on the
+            // way, so none is skipped.
             let next = next.clamp(t.min, t.max);
-            Value::Degrees(next - next.rem_euclid(t.step.max(1)))
+            let past = next.rem_euclid(t.step.max(1));
+            Value::Degrees(if up || past == 0 {
+                next - past
+            } else {
+                next - past + t.step
+            })
         }
         Value::LiftOff(LiftOff::Low) => Value::LiftOff(LiftOff::High),
         Value::LiftOff(LiftOff::High) => Value::LiftOff(LiftOff::Low),
@@ -1089,25 +1109,26 @@ fn step(f: &Features, control: Control, current: Value, dir: i8, big: bool) -> V
             if pct > w.max {
                 return if up { current } else { Value::Percent(w.max) };
             }
-            let by = if big { w.max } else { w.step };
-            let next = if up {
-                pct.saturating_add(by)
-            } else {
-                pct.saturating_sub(by)
-            };
-            Value::Percent((next / w.step * w.step).min(w.max))
+            Value::Percent(step_percent(pct, w.step, w.max, up, big))
         }
         Value::Effect(effect) => Value::Effect(walk(&Effect::OFFERED, effect, up, big)),
         Value::Color(color) => Value::Color(walk(&COLORS.map(|(_, c)| c), color, up, big)),
         Value::Brightness(pct) => {
-            let by = if big { BRIGHTNESS_MAX } else { BRIGHTNESS_STEP };
-            let next = if up {
-                pct.saturating_add(by)
-            } else {
-                pct.saturating_sub(by)
-            };
-            Value::Brightness((next / BRIGHTNESS_STEP * BRIGHTNESS_STEP).min(BRIGHTNESS_MAX))
+            Value::Brightness(step_percent(pct, BRIGHTNESS_STEP, BRIGHTNESS_MAX, up, big))
         }
+    }
+}
+
+/// The next multiple of `step` above `pct` (below it, `up` false), at most
+/// `max`, or the last (0) with `big`. From between two, the nearer one that
+/// way, so none is skipped.
+fn step_percent(pct: u8, step: u8, max: u8, up: bool, big: bool) -> u8 {
+    let step = step.max(1);
+    match (up, big) {
+        (true, true) => max,
+        (false, true) => 0,
+        (true, false) => (pct / step).saturating_add(1).saturating_mul(step).min(max),
+        (false, false) => pct.div_ceil(step).saturating_sub(1).saturating_mul(step),
     }
 }
 
@@ -1126,8 +1147,23 @@ fn walk<T: Copy + PartialEq>(choices: &[T], current: T, up: bool, big: bool) -> 
 }
 
 /// Ctrl+C quits from every screen, help and the too-small notice included.
-fn is_ctrl_c(code: KeyCode, mods: KeyModifiers) -> bool {
+pub fn is_ctrl_c(code: KeyCode, mods: KeyModifiers) -> bool {
     mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c')
+}
+
+/// Esc, or a key read together with one (typed fast in tmux, batched by SSH),
+/// which arrives as Alt+key: it counts as the Esc, or Esc then Enter would
+/// apply the edit it cancels. Arrows with Alt held are their own sequences, so
+/// they stay arrows.
+pub fn is_esc(code: KeyCode, mods: KeyModifiers) -> bool {
+    match code {
+        KeyCode::Esc => true,
+        KeyCode::Char(_) | KeyCode::Enter | KeyCode::Backspace | KeyCode::Tab => {
+            mods.contains(KeyModifiers::ALT)
+        }
+        // KeyCode has many keys rogctl doesn't use.
+        _ => false,
+    }
 }
 
 /// Finds a model by name for `--demo`, ignoring case; the wireless entry if
@@ -1957,7 +1993,7 @@ mod tests {
             color: red,
         });
         press(&mut app, KeyCode::Left);
-        assert_eq!(app.edit.map(|e| e.value), Some(Value::Brightness(30)));
+        assert_eq!(app.edit.map(|e| e.value), Some(Value::Brightness(40)));
     }
 
     /// The colour is locked while the effect picks its own; an effect rogctl
@@ -2301,11 +2337,89 @@ mod tests {
         );
         assert_eq!(
             step(f, control, Value::Degrees(3), -1, false),
-            Value::Degrees(-5)
+            Value::Degrees(0)
         );
         assert_eq!(
             step(f, control, Value::Degrees(0), -1, true),
             Value::Degrees(-20)
         );
+    }
+
+    /// In raw mode a terminal sends Ctrl+letter as the letter with Ctrl held:
+    /// Ctrl+L to redraw, or Ctrl+H from a Backspace key set to send it.
+    #[test]
+    fn ctrl_with_a_letter_is_not_the_letters_key() {
+        let mut app = demo("ROG Harpe II Ace");
+        focus(&mut app, Control::PollingRate);
+        for c in ['l', 'j', 'k', 'q', 'r', '4', ' ', '?'] {
+            assert_eq!(
+                app.handle_key(KeyCode::Char(c), KeyModifiers::CONTROL),
+                None,
+                "Ctrl+{c}"
+            );
+        }
+        assert_eq!(app.edit, None);
+        assert_eq!(app.focused(), Some(Control::PollingRate));
+        assert!(!app.quit && !app.help);
+
+        focus(&mut app, Control::Stage(0));
+        for c in "1600".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        app.handle_key(KeyCode::Char('h'), KeyModifiers::CONTROL);
+        assert_eq!(app.edit.map(|e| e.value), Some(Value::Dpi(160)));
+        assert!(app.edit.is_some_and(|e| e.typed));
+    }
+
+    /// Esc and the next key, read together, arrive as Alt+key. The edit is
+    /// cancelled, never applied, and the key does nothing.
+    #[test]
+    fn esc_with_a_key_right_behind_it_only_cancels() {
+        let mut app = demo("ROG Harpe II Ace");
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Char(' '),
+            KeyCode::Char('l'),
+            KeyCode::Char('q'),
+            KeyCode::Char('r'),
+            KeyCode::Backspace,
+            KeyCode::Tab,
+        ] {
+            press(&mut app, KeyCode::Right);
+            assert!(app.edit.is_some());
+            assert_eq!(app.handle_key(code, KeyModifiers::ALT), None, "{code:?}");
+            assert_eq!(app.edit, None, "{code:?}");
+            assert!(!app.quit, "{code:?}");
+        }
+        press(&mut app, KeyCode::Char('?'));
+        app.handle_key(KeyCode::Enter, KeyModifiers::ALT);
+        assert!(!app.help);
+    }
+
+    /// Another program can set a value between rogctl's choices: ← and →
+    /// go to the nearest one on that side, not past it.
+    #[test]
+    fn arrows_from_between_two_choices_skip_none() {
+        let mut app = demo("ROG Harpe II Ace");
+        let f = &app.model.unwrap().features;
+        let steps = |control, value| [-1, 1].map(|dir| step(f, control, value, dir, false));
+        assert_eq!(
+            steps(Control::Brightness, Value::Brightness(35)),
+            [Value::Brightness(30), Value::Brightness(40)]
+        );
+        assert_eq!(
+            steps(Control::Brightness, Value::Brightness(5)),
+            [Value::Brightness(0), Value::Brightness(10)]
+        );
+        assert_eq!(
+            steps(Control::LowBatteryWarning, Value::Percent(15)),
+            [Value::Percent(10), Value::Percent(20)]
+        );
+        app = demo("ROG Keris II Ace");
+        let f = &app.model.unwrap().features;
+        let steps =
+            |d| [-1, 1].map(|dir| step(f, Control::AngleTuning, Value::Degrees(d), dir, false));
+        assert_eq!(steps(3), [Value::Degrees(0), Value::Degrees(5)]);
+        assert_eq!(steps(-3), [Value::Degrees(-5), Value::Degrees(0)]);
     }
 }
