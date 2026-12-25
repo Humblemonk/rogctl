@@ -6,6 +6,47 @@ have, run `rogctl --version`, or look at the end of the footer in `rogctl settin
 
 Releases that need you to do something after upgrading have an **Upgrading** note.
 
+## 2.12.0 — 2026-12-24
+
+### Fixed
+
+- In `rogctl settings`, Esc cancels a change even when the next key arrives right behind it, as
+  over SSH or in tmux. The two were read as Alt with that key, so Esc then a quick Enter
+  applied the change instead, and a paste right behind Esc could apply one by itself. What
+  arrives together with an Esc is now dropped, up to the next half-second pause.
+- `rogctl settings` ends when its terminal is closed or its SSH connection drops. It kept
+  running on a full CPU core until it was killed with SIGKILL.
+- `rogctl settings` reads all the keys when many come at once, as from a key held down while it
+  waits on the mouse. Past 1 KB it left the rest until another key was pressed, and then acted
+  on them late, or didn't react to `q` or Ctrl+C.
+- `rogctl settings` no longer freezes, battery level included, until the next key after a
+  sequence it doesn't know, such as Alt+[.
+- In `rogctl settings`, when you start typing while it reads or changes the mouse's settings,
+  none of it counts, up to the next half-second pause. Only the keys typed before it was done
+  were dropped, so `1600` typed as it finished could set 600. The same goes for typing begun
+  while the terminal is too small.
+- In `rogctl settings`, Ctrl with a letter no longer acts as the letter: Ctrl+L, to redraw,
+  stepped the value. Backspace works in terminals that send Ctrl+H for it.
+- In `rogctl settings`, ← from a value another program set between two choices, such as 35%
+  brightness, goes to the next one down (30%), not past it.
+- Two Plasma widgets with the same settings no longer both notify the same low battery when
+  they read it at the same moment, as after a login: Plasma ran one read for both.
+- The Noctalia widget says it couldn't start rogctl when the binary set is a path that doesn't
+  exist or can't be run, as the other widgets do, instead of "exited with status 127".
+- Running `rogctl configure noctalia` or `dms` again after an update that failed at its last
+  step loads the new version, or says how to, instead of only saying it was reinstalled.
+- `rogctl configure noctalia --remove` says the plugin isn't installed when only files you added
+  are left in its directory, instead of disabling and removing it again.
+- `rogctl settings get`, `set`, `export` and `import` say to install the udev rule when rogctl
+  isn't allowed to open the mouse, as `rogctl battery` and the settings screen do.
+- `rogctl settings set brightness=0%` and `low-battery-warning=0%` are taken, as `0` and `off`
+  were.
+- `rogctl settings set`, `export` and `import` refuse `--format text` too, as they do the other
+  formats, instead of ignoring it.
+- `rogctl settings import` no longer prints control characters from the file in its errors.
+- The release archives have the documents and pictures the readme links to, at its paths:
+  `CHANGELOG.md` is now in `docs/`, next to `cli.md`.
+
 ## 2.11.0 — 2026-12-13
 
 ### Fixed

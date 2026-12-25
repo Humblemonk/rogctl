@@ -60,7 +60,9 @@ pub fn run(command: Command, demo: Option<Option<&str>>, dry_run: bool) -> u8 {
         Command::Set(args) => parse_args(&app, &args)
             .map(|wanted| apply_all(&mut app, send(device.as_ref()), wanted, dry_run, Kind::Set)),
         Command::Import(file) => read_file(&file)
-            .and_then(|text| parse_file(&app, &file.display().to_string(), &text))
+            .and_then(|text| {
+                parse_file(&app, &file.display().to_string(), &text).map_err(|e| printable(&e))
+            })
             .map(|(wanted, skipped)| {
                 let kind = Kind::Import { skipped };
                 apply_all(&mut app, send(device.as_ref()), wanted, dry_run, kind)
@@ -108,7 +110,7 @@ fn load(demo: Option<Option<&str>>) -> Result<(App, Option<Device>), (u8, String
         }
         Err(e) => Err((
             EXIT_ERROR,
-            format!("{name}: {}: {e}\n", device.hidraw.display()),
+            format!("{name}: {}\n", crate::read_error(&device.hidraw, &e)),
         )),
     }
 }
@@ -287,7 +289,8 @@ fn json_text(json: &Json) -> String {
 
 /// How `value` may be written: as `get` and the settings screen show it
 /// (`1000 Hz`, `Colour cycle`), without the space before a unit (`1000hz`),
-/// and as `export` writes it (`1000`, `colour-cycle`). Matched ignoring case,
+/// and as `export` writes it (`1000`, `colour-cycle`), a percentage of 0,
+/// shown as `Off`, with its unit too (`0%`). Matched ignoring case,
 /// nothing else: a sign or separator could make another valid value.
 fn spellings(value: Value) -> Vec<String> {
     let shown = value.to_string();
@@ -296,6 +299,9 @@ fn spellings(value: Value) -> Vec<String> {
         && is_digits(number)
     {
         list.push(format!("{number}{unit}"));
+    }
+    if matches!(value, Value::Percent(0) | Value::Brightness(0)) {
+        list.push("0%".into());
     }
     list.extend(json_value(value).map(|j| json_text(&j)));
     list
@@ -549,6 +555,12 @@ fn read_file(path: &Path) -> Result<String, String> {
         return Ok(text);
     }
     fs::read_to_string(path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))
+}
+
+/// `text`, which may quote the file, without the control characters that a
+/// terminal would act on.
+fn printable(text: &str) -> String {
+    text.replace(char::is_control, "\u{fffd}")
 }
 
 /// A file's `settings` in the order written, with any key given twice, which
@@ -1148,7 +1160,12 @@ mod tests {
         assert!(
             err("low-battery-warning", "-1").starts_with("low-battery-warning takes one of: off, ")
         );
-        for (key, text) in [("brightness", "off"), ("motion-sync", "on")] {
+        for (key, text) in [
+            ("brightness", "off"),
+            ("brightness", "0%"),
+            ("low-battery-warning", "0%"),
+            ("motion-sync", "on"),
+        ] {
             assert!(value(&app, key, text).is_ok(), "{key}={text}");
         }
     }
@@ -1955,5 +1972,13 @@ mod tests {
         assert!(read_back_holds(&before, &change, &after));
         after.settings.motion_sync = before.settings.motion_sync;
         assert!(!read_back_holds(&before, &change, &after));
+    }
+
+    #[test]
+    fn a_files_control_characters_are_not_printed() {
+        assert_eq!(
+            printable("Unknown setting \u{1b}[31mdpi°\u{7}"),
+            "Unknown setting \u{fffd}[31mdpi°\u{fffd}"
+        );
     }
 }

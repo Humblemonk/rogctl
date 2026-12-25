@@ -141,7 +141,7 @@ updating rogctl updates the widget. `--remove` removes the widget.
 
 | Desktop | Install | Remove |
 | --- | --- | --- |
-| `noctalia` | Copies the plugin to `$XDG_DATA_HOME/noctalia/plugins/rog-mouse-battery`, then enables it with `noctalia msg` (and reloads Noctalia's config on an update) | Disables it, then deletes its files |
+| `noctalia` | Copies the plugin to `$XDG_DATA_HOME/noctalia/plugins/rog-mouse-battery`, then enables it with `noctalia msg` (and reloads Noctalia's config on an update or a reinstall) | Disables it, then deletes its files |
 | `waybar` | Prints the module, its CSS and the steps; doesn't edit the Waybar config | Prints the steps |
 | `quickshell` | Copies three files next to `$XDG_CONFIG_HOME/quickshell/shell.qml` | Deletes them, keeping `RogMouseSettings.qml` if you changed it |
 | `dms` | Copies the plugin to `$XDG_CONFIG_HOME/dms/plugins/RogMouseBattery`, or to `DankMaterialShell/plugins` when there's a `DankMaterialShell` directory (or a link to one) and no `dms`, as before DankMaterialShell 2.0; then rescans with `dms ipc` | Deletes its files, then rescans |

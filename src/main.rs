@@ -1487,7 +1487,7 @@ fn main() -> ExitCode {
         let command = match (name.as_str(), settings_args.len()) {
             (_, _) if output.format == Format::Waybar => None,
             ("get", 0) => Some(settings::Command::Get { json }),
-            (_, _) if json => None,
+            (_, _) if format_given => None,
             ("set", _) => settings_args
                 .into_iter()
                 .map(OsString::into_string)

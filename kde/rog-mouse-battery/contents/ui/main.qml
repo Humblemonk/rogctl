@@ -106,6 +106,11 @@ PlasmoidItem {
     // The last read started, built from the settings when it starts; one
     // started before they changed is ignored when it finishes.
     property string command: ""
+    // Ends the command as a shell comment, so each widget's differs. Every
+    // widget in plasmashell shares one executable engine, which runs a command
+    // two of them ask for at once only once and gives both its output: each
+    // would then notify the same `notify_low`.
+    readonly property string instance: String(Math.random()).slice(2)
     // When the last read started (wall clock), to notice a resume.
     property real lastRead: 0
     // When a plug or resume was last noticed: for a minute after, read every
@@ -120,7 +125,7 @@ PlasmoidItem {
 
     function refresh() {
         lastRead = Date.now();
-        command = shellQuote(binary) + " battery --json --device " + device + " --low-threshold " + lowThreshold;
+        command = shellQuote(binary) + " battery --json --device " + device + " --low-threshold " + lowThreshold + " # " + instance;
         executable.connectSource(command);
     }
 

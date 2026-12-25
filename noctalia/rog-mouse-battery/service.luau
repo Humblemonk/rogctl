@@ -101,7 +101,10 @@ local function handleLine(line)
       return
     end
     exitedAt = os.time()
-    publishError(noctalia.tr("error.exited", { binary = streamBinary, code = line:sub(#EXIT_MARKER + 1) }))
+    local code = line:sub(#EXIT_MARKER + 1)
+    -- The shell's 127 and 126: a path that doesn't exist, or can't be run.
+    local key = (code == "127" or code == "126") and "error.launch_failed" or "error.exited"
+    publishError(noctalia.tr(key, { binary = streamBinary, code = code }))
     return
   end
   local decoded, err = noctalia.json.decode(line)
