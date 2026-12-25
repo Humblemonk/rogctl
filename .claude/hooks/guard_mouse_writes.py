@@ -40,7 +40,8 @@ DENIAL = {
 # the only one not kept (group 1). After `)` a `#` may be literal, as in `$(x)#`.
 UNIT = r"""\\[^\n]|'[^']*'|"(?:\\.|[^"\\])*"|[^\s;&|()<>'"\\#]"""
 COMMENT = re.compile(
-    rf"((?:{UNIT})(?:{UNIT}|\#|\\\n)*|\\\n)|(?<!\))\#[^\n]*", re.DOTALL
+    rf"((?:{UNIT})(?:{UNIT}|\#|\\\n)*|\\\n)|(?<!\))\#[^\n]*",
+    re.DOTALL,
 )
 
 
