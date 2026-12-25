@@ -39,7 +39,9 @@ DENIAL = {
 # A word, whose quoted or inner `#` is literal; a continued line; or a comment,
 # the only one not kept (group 1). After `)` a `#` may be literal, as in `$(x)#`.
 UNIT = r"""\\[^\n]|'[^']*'|"(?:\\.|[^"\\])*"|[^\s;&|()<>'"\\#]"""
-COMMENT = re.compile(rf"((?:{UNIT})(?:{UNIT}|\#|\\\n)*|\\\n)|(?<!\))\#[^\n]*", re.DOTALL)
+COMMENT = re.compile(
+    rf"((?:{UNIT})(?:{UNIT}|\#|\\\n)*|\\\n)|(?<!\))\#[^\n]*", re.DOTALL
+)
 
 
 def simple_commands(command: str) -> list[list[str]]:
