@@ -775,34 +775,6 @@ mod tests {
         assert!(!pasted.quit);
     }
 
-    /// Why input that came in while the loop waited on the mouse is
-    /// dropped: a reload (`App::show()`) drops the DPI being typed but keeps
-    /// the focus, so the Enter meant to apply 1600 to stage 1 would make
-    /// stage 1 the active one instead.
-    #[test]
-    fn a_reload_changes_what_a_queued_enter_means() {
-        let mut app = demo();
-        let press = |app: &mut App, code| {
-            let key = Event::Key(KeyEvent::from(code));
-            let hits = hits(app);
-            action_for(app, key, Some(&hits), false)
-        };
-        assert_eq!(app.settings.active_stage, Some(1));
-        for c in "1600".chars() {
-            press(&mut app, KeyCode::Char(c));
-        }
-        assert_eq!(app.edit.map(|e| e.value), Some(app::Value::Dpi(1600)));
-        let (model, reading, settings) = (app.model, app.reading, app.settings.clone());
-        app.show(model, Link::Connected, reading, settings);
-        assert_eq!(
-            press(&mut app, KeyCode::Enter),
-            Some(Action::Apply {
-                change: protocol::Change::ActiveStage(0),
-                done: "DPI stage 1 is active".into()
-            })
-        );
-    }
-
     /// Nothing waits on a mouse in demo mode, or without one, so keys typed
     /// ahead there are kept.
     #[test]

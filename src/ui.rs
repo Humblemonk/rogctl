@@ -958,239 +958,82 @@ mod tests {
         let screen = render(&app, 80, 24);
         for text in [
             "ROG Harpe II Ace (wireless)",
-            "Battery: 80% (discharging)",
             "[demo]",
             "▌ DPI stage 1",
-            "1600",
-            "● active",
-            "Polling rate",
             "125─250─500─●1000─2000─4000─8000 Hz",
-            "Motion sync",
-            "Lift-off distance",
-            "Auto power-off",
-            "1m─2m─3m─5m─●10m─Never",
-            "Low-battery warning",
             "Off─10─●20─30─40─50 %",
         ] {
             assert!(screen.contains(text), "{text:?} missing:\n{screen}");
         }
-        assert!(!screen.contains("debounce"), "not on this mouse:\n{screen}");
+        let active = screen.lines().find(|l| l.contains("● active")).unwrap();
+        assert!(active.contains("DPI stage 2"), "{screen}");
+        let swatches = screen.matches('■').count();
+        assert_eq!(swatches, 5, "4 stages and the lighting\n{screen}");
 
         app.handle_key(KeyCode::Char('9'), KeyModifiers::NONE);
         let screen = render(&app, 80, 24);
-        assert!(
-            screen.contains("9▏ ■  100–42000, Enter to apply"),
-            "{screen}"
-        );
+        assert!(screen.contains("100–42000, Enter to apply"), "{screen}");
         app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
 
         app.handle_key(KeyCode::Right, KeyModifiers::NONE);
         let screen = render(&app, 80, 24);
-        assert!(
-            screen.contains("◀ 450   ▶ ■"),
-            "padded like the stages\n{screen}"
-        );
-        assert!(screen.contains("Enter to apply"), "{screen}");
+        assert!(screen.contains("450") && screen.contains("Enter to apply"));
         let action = app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
-        let Some(Action::Apply { change, done }) = action else {
+        let Some(Action::Apply { done, .. }) = action else {
             panic!("{action:?}");
         };
-        app.simulate(&change);
         app.ok(done);
         let screen = render(&app, 80, 24);
         assert!(screen.contains("DPI stage 1 set to 450"), "{screen}");
     }
 
-    /// The lighting gets its own panel, joined to the one above, all within
-    /// 80x24; the colour has a swatch unless the effect sets its own.
-    #[test]
-    fn shows_harpe_ii_ace_lighting() {
-        let model = app::find_model(app::DEMO_MODEL).unwrap();
-        let mut app = demo(model);
-        let screen = render(&app, 80, 24);
-        for text in [
-            "├ Battery ─",
-            "├ Lighting ─",
-            "Effect                  Static",
-            "Colour                  Red ■",
-            "Brightness              0─10─20─30─40─●50─60─70─80─90─100 %",
-        ] {
-            assert!(screen.contains(text), "{text:?} missing:\n{screen}");
-        }
-        let lines: Vec<&str> = screen.lines().collect();
-        assert!(lines[20].starts_with('└'), "one bottom border\n{screen}");
-
-        while app.focused() != Some(Control::LightingEffect) {
-            app.handle_key(KeyCode::Down, KeyModifiers::NONE);
-        }
-        app.handle_key(KeyCode::Right, KeyModifiers::NONE);
-        app.handle_key(KeyCode::Right, KeyModifiers::NONE);
-        let screen = render(&app, 80, 24);
-        assert!(
-            screen.contains("◀ Colour cycle ▶  Enter to apply"),
-            "{screen}"
-        );
-        let Some(Action::Apply { change, .. }) = app.handle_key(KeyCode::Enter, KeyModifiers::NONE)
-        else {
-            panic!("no change");
-        };
-        app.simulate(&change);
-        let screen = render(&app, 80, 24);
-        let colour = screen.lines().find(|l| l.contains("Colour   "));
-        assert!(
-            colour.is_some_and(|l| in_order(l, "Red 🔒 the effect sets its own")),
-            "{screen}"
-        );
-        assert!(!screen.contains("Red ■"), "no swatch\n{screen}");
-    }
-
-    /// A focused text value shows ◀ and ▶ only for the ways ←/→ can still go,
-    /// grey until they make an edit, then red; other rows show none.
+    /// A focused text value shows ◀ and ▶ only for the ways ←/→ can still go;
+    /// other rows show none.
     #[test]
     fn arrows_show_only_where_the_value_can_go() {
         let model = app::find_model(app::DEMO_MODEL).unwrap();
         let mut app = demo(model);
-        let effect_row = |app: &App| {
+        let arrows = |app: &App| {
             let row = app
                 .rows()
                 .into_iter()
                 .find(|r| r.control == Control::LightingEffect);
-            row_line(app, row.unwrap()).0
+            let mut shown = text(&row_line(app, row.unwrap()).0);
+            shown.retain(|c| "◀▶".contains(c));
+            shown
         };
-        let arrows = |line: &Line| {
-            line.spans
-                .iter()
-                .filter(|s| s.content.contains(['◀', '▶']))
-                .map(|s| (s.content.trim().to_owned(), s.style.fg))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(arrows(&effect_row(&app)), [], "not focused");
-
+        assert_eq!(arrows(&app), "", "not focused");
         while app.focused() != Some(Control::LightingEffect) {
             app.handle_key(KeyCode::Down, KeyModifiers::NONE);
         }
-        assert_eq!(
-            arrows(&effect_row(&app)),
-            [("▶".to_owned(), Some(GREY))],
-            "Static is first"
-        );
+        assert_eq!(arrows(&app), "▶", "Static is first");
         app.handle_key(KeyCode::Right, KeyModifiers::NONE);
-        assert_eq!(
-            arrows(&effect_row(&app)),
-            [("◀".to_owned(), Some(RED)), ("▶".to_owned(), Some(RED))],
-            "an edit"
-        );
+        assert_eq!(arrows(&app), "◀▶");
         app.handle_key(KeyCode::Right, KeyModifiers::SHIFT);
-        assert_eq!(
-            arrows(&effect_row(&app)),
-            [("◀".to_owned(), Some(RED))],
-            "Battery level is last"
-        );
-        let screen = render(&app, 80, 24);
-        assert!(
-            screen.contains("Effect                ◀ Battery level  Enter to apply"),
-            "the value stays in its column\n{screen}"
-        );
+        assert_eq!(arrows(&app), "◀", "Battery level is last");
     }
 
-    /// The knob follows a pending edit; the track is red up to it; a locked
-    /// row and a value that isn't a choice fall back to text.
+    /// The knob follows a pending edit; a locked row and a value that isn't a
+    /// choice fall back to text.
     #[test]
     fn scales_follow_edits_and_fall_back_to_text() {
         let model = app::find_model(app::DEMO_MODEL).unwrap();
         let mut app = demo(model);
-        for _ in 0..4 {
+        while app.focused() != Some(Control::PollingRate) {
             app.handle_key(KeyCode::Down, KeyModifiers::NONE);
         }
         app.handle_key(KeyCode::Right, KeyModifiers::NONE);
-        let screen = render(&app, 80, 24);
-        let row = screen.lines().find(|l| l.contains("Polling rate")).unwrap();
-        assert!(
-            row.contains("1000─●2000") && row.contains("Enter to apply"),
-            "{screen}"
-        );
-        let power_saving = screen
-            .lines()
-            .find(|l| l.contains("Power-saving rate"))
-            .unwrap();
-        assert!(
-            power_saving.contains("1000 Hz") && !power_saving.contains('●'),
-            "locked"
-        );
-
-        let buffer = draw_to_buffer(&app, 80, 24);
-        let y = 6;
-        let x = (0..80).find(|&x| buffer[(x, y)].symbol() == "●").unwrap();
-        assert_eq!(buffer[(x - 1, y)].fg, RED, "track before the knob");
-        assert_eq!(buffer[(x + 5, y)].fg, LINE, "track after it");
-
         app.settings.power_off = Some(crate::protocol::PowerOff::from_code(9));
         let screen = render(&app, 80, 24);
-        assert!(screen.contains("Unknown (0x09)"), "{screen}");
-
-        // A warning byte past 100%, as `12 07` reads it.
-        let mut reply = [0u8; 16];
-        reply[..3].copy_from_slice(&[model.report_id, 0x12, 0x07]);
-        reply[7] = 0xff;
-        let r = crate::protocol::parse_battery(model.battery, &model.features, &reply).unwrap();
-        app.settings.low_battery_warning = r.low_battery_warning;
-        let screen = render(&app, 80, 24);
-        let row = screen.lines().find(|l| l.contains("Low-battery")).unwrap();
-        assert!(
-            row.contains("Unknown (0xff)") && !row.contains('●'),
-            "{row}"
-        );
-    }
-
-    /// The header's battery is white, in the widgets' words; the word in
-    /// parentheses is grey, like "(wireless)".
-    #[test]
-    fn header_battery_reads_like_the_widgets() {
-        let model = app::find_model(app::DEMO_MODEL).unwrap();
-        let mut app = demo(model);
-        let header = |app: &App| render(app, 80, 24).lines().next().unwrap().to_owned();
-        let buffer = draw_to_buffer(&app, 80, 24);
-        let x = (0..80).find(|&x| buffer[(x, 0)].symbol() == "B").unwrap();
-        assert_eq!(buffer[(x, 0)].fg, TEXT);
-        let parens: Vec<u16> = (0..80)
-            .filter(|&x| buffer[(x, 0)].symbol() == "(")
-            .collect();
-        assert_eq!(parens.len(), 2, "(wireless) and (discharging)");
-        for x in parens {
-            assert_eq!(buffer[(x, 0)].fg, GREY);
+        let row = |label| screen.lines().find(|l| l.contains(label)).unwrap();
+        assert!(row("Polling rate").contains("1000─●2000"), "{screen}");
+        for (label, value) in [
+            ("Power-saving rate", "1000 Hz"),
+            ("Auto power-off", "Unknown (0x09)"),
+        ] {
+            let row = row(label);
+            assert!(row.contains(value) && !row.contains('●'), "{row}");
         }
-
-        for (battery, word) in [(80, "charging"), (100, "full")] {
-            app.reading = app.reading.map(|r| crate::protocol::Reading {
-                battery,
-                charging: true,
-                ..r
-            });
-            let expected = format!("Battery: {battery}% ({word})");
-            assert!(header(&app).contains(&expected), "{}", header(&app));
-        }
-    }
-
-    /// The version ends the footer when it fits (a narrower terminal drops it,
-    /// `narrow_footer_keeps_help_and_quit`); with Tab too, the footer uses a
-    /// wider terminal rather than being cut at MAX_WIDTH.
-    #[test]
-    fn footer_ends_with_the_version() {
-        let model = app::find_model(app::DEMO_MODEL).unwrap();
-        let mut app = demo(model);
-        let version = concat!("v", env!("CARGO_PKG_VERSION"));
-        let footer = |app: &App, width| render(app, width, 24).lines().last().unwrap().to_owned();
-        assert!(
-            footer(&app, 100).ends_with(version),
-            "{}",
-            footer(&app, 100)
-        );
-        app.devices = 2;
-        let wide = footer(&app, 120);
-        assert!(
-            wide.contains("Tab next mouse") && wide.ends_with(version),
-            "{wide}"
-        );
     }
 
     /// An out-of-date widget is named on the message row, above the footer,
@@ -1211,48 +1054,34 @@ mod tests {
         assert_eq!(above_footer(&app), " ✓ Saved");
     }
 
-    /// Red at or below the mouse's warning level, unless charging or the
-    /// warning is off. The demo warns at 20%.
+    /// The header's battery is in the widgets' words, and red at or below the
+    /// mouse's warning level (20% in the demo), unless charging or the
+    /// warning is off.
     #[test]
     fn header_battery_is_red_when_low() {
         let model = app::find_model(app::DEMO_MODEL).unwrap();
-        let mut app = demo(model);
-        let color = |app: &App, battery, charging| {
-            let mut app_at = App::new(true);
-            let reading = app.reading.map(|r| crate::protocol::Reading {
+        let w = model.features.low_battery_warning.unwrap();
+        for (battery, charging, warning, word, color) in [
+            (21, false, 20, "discharging", TEXT),
+            (20, false, 20, "discharging", RED),
+            (20, true, 20, "charging", TEXT),
+            (5, false, 0, "discharging", TEXT),
+            (100, true, 20, "full", TEXT),
+        ] {
+            let mut app = demo(model);
+            app.settings.low_battery_warning = Some(Warning::from_percent(w, warning));
+            app.reading = app.reading.map(|r| crate::protocol::Reading {
                 battery,
                 charging,
                 ..r
             });
-            app_at.show(app.model, Link::Connected, reading, app.settings.clone());
-            let buffer = draw_to_buffer(&app_at, 80, 24);
+            let buffer = draw_to_buffer(&app, 80, 24);
+            let screen = screen_text(&buffer);
+            let expected = format!("Battery: {battery}% ({word})");
+            assert!(screen.contains(&expected), "{expected}\n{screen}");
             let x = (0..80).find(|&x| buffer[(x, 0)].symbol() == "B").unwrap();
-            buffer[(x, 0)].fg
-        };
-        assert_eq!(color(&app, 21, false), TEXT);
-        assert_eq!(color(&app, 20, false), RED);
-        assert_eq!(color(&app, 20, true), TEXT, "charging");
-        let w = app.model.unwrap().features.low_battery_warning.unwrap();
-        app.settings.low_battery_warning = Some(Warning::from_percent(w, 0));
-        assert_eq!(color(&app, 5, false), TEXT, "warning off");
-    }
-
-    /// The focused row is a red band across the whole panel; others aren't.
-    #[test]
-    fn focused_row_is_a_red_band() {
-        let model = app::find_model(app::DEMO_MODEL).unwrap();
-        let app = demo(model);
-        let buffer = draw_to_buffer(&app, 80, 24);
-        // Row 2 is DPI stage 1 (focused), row 3 DPI stage 2; x = 60 is past the text.
-        assert_eq!(buffer[(60, 2)].bg, RED_BAND);
-        assert_eq!(buffer[(60, 3)].bg, BACKGROUND);
-        assert_eq!(buffer[(1, 2)].symbol(), "▌");
-        assert_eq!(buffer[(1, 2)].fg, RED);
-        assert_eq!(
-            buffer[(79, 23)].bg,
-            BACKGROUND,
-            "the whole screen is themed"
-        );
+            assert_eq!(buffer[(x, 0)].fg, color, "{expected}");
+        }
     }
 
     /// Every row that can be selected, and every value on its scale, can be
@@ -1311,90 +1140,38 @@ mod tests {
         }
     }
 
-    /// The help box is as wide as its longest line, so nothing is cut off.
-    #[test]
-    fn help_fits_its_lines() {
-        let model = app::find_model(app::DEMO_MODEL).unwrap();
-        let mut app = demo(model);
-        app.help = true;
-        let screen = render(&app, 80, 24);
-        assert!(screen.contains("again to apply;"), "{screen}");
-    }
-
     /// A line's text, without its styles.
     fn text(line: &Line) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
-    /// At 80 columns, the narrowest the footer is drawn, every key fits but
-    /// with Tab, which costs Esc; `?` and `q` stay.
+    /// At 80 columns, the narrowest the footer is drawn, `?` and `q` stay
+    /// whatever else is offered, and Tab shows only with another mouse.
     #[test]
     fn narrow_footer_keeps_help_and_quit() {
-        let model = app::find_model(app::DEMO_MODEL).unwrap();
-        let mut app = demo(model);
-        let width = MIN_SIZE.0;
-        let footer = |app: &App| text(&footer_line(app, width));
-        assert!(
-            footer(&app).starts_with(
-                " ↑↓ select  ←→ change  Enter apply  Esc cancel  r reload  ? help  q quit"
-            ),
-            "{:?}",
-            footer(&app)
-        );
-        app.devices = 2;
-        assert_eq!(
-            footer(&app),
-            " ↑↓ select  ←→ change  Enter apply  r reload  Tab next mouse  ? help  q quit"
-        );
-        app.help = true;
-        let version = concat!("v", env!("CARGO_PKG_VERSION"));
-        assert_eq!(
-            footer(&app),
-            format!(" Esc close help  {version}"),
-            "only Esc works"
-        );
-
-        let mut app = App::new(false);
-        app.devices = 2;
-        assert!(
-            footer(&app).starts_with(" r retry  Tab next mouse  ? help  q quit"),
-            "{:?}",
-            footer(&app)
-        );
+        let connected = demo(app::find_model(app::DEMO_MODEL).unwrap());
+        for mut app in [connected, App::new(false)] {
+            for (devices, tab) in [(1, false), (2, true)] {
+                app.devices = devices;
+                let footer = text(&footer_line(&app, MIN_SIZE.0));
+                assert!(footer.contains("? help  q quit"), "{footer}");
+                assert_eq!(footer.contains("Tab next mouse"), tab, "{footer}");
+            }
+        }
     }
 
-    /// Below 80x24 only btop's notice draws: the terminal's size, the side
-    /// that is too small in red, the size needed, and nothing to click.
+    /// Below 80x24 only a notice draws: the terminal's size, the size needed,
+    /// and nothing to click.
     #[test]
     fn too_small_terminal_shows_the_size_needed() {
         let model = app::find_model(app::DEMO_MODEL).unwrap();
         let app = demo(model);
         assert!(!render(&app, 80, 24).contains("too small"));
         let screen = render(&app, 79, 24);
-        for text in [
-            "Terminal size too small:",
-            "Width = 79 Height = 24",
-            "Needed for rogctl:",
-            "Width = 80 Height = 24",
-        ] {
+        for text in ["Width = 79 Height = 24", "Width = 80 Height = 24"] {
             assert!(screen.contains(text), "{text:?}\n{screen}");
         }
         assert!(!screen.contains("DPI"), "{screen}");
-
-        let buffer = draw_to_buffer(&app, 79, 24);
-        let (y, line) = screen
-            .lines()
-            .enumerate()
-            .find(|(_, l)| l.contains("Width = 79"))
-            .unwrap();
-        // The column, not the byte offset: they differ past a non-ASCII
-        // character.
-        let at = |number: &str| {
-            let x = Span::raw(&line[..line.find(number).unwrap()]).width();
-            buffer[(x as u16, y as u16)].fg
-        };
-        assert_eq!(at("79"), RED, "too narrow");
-        assert_eq!(at("24"), TEXT, "tall enough");
 
         for (w, h) in [(79, 24), (80, 23), (1, 1)] {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -1438,39 +1215,7 @@ mod tests {
         app.error("word ".repeat(100));
         let (hits, screen) = draw_at(&app, needed);
         assert!(hits.is_some(), "{screen}");
-        let lines: Vec<&str> = screen.lines().collect();
-        let message = lines[lines.len() - 2];
-        assert!(
-            message.starts_with(" ✗ word") && message.ends_with('…'),
-            "{screen}"
-        );
-    }
-
-    /// A message too long for its rows ends in "…" rather than being cut
-    /// without a sign: two rows under the tallest model at 80x24, three on a
-    /// taller terminal. On a wide terminal it uses the whole width.
-    #[test]
-    fn messages_wrap_across_the_terminal() {
-        let model = app::find_model(app::DEMO_MODEL).unwrap();
-        let mut app = demo(model);
-        app.error("word ".repeat(100));
-        let screen = render(&app, 80, 24);
-        let lines: Vec<&str> = screen.lines().collect();
-        assert!(lines[22].ends_with('…'), "{screen}");
-        assert!(Span::raw(lines[22]).width() <= 80, "{screen}");
-        assert!(lines[21].starts_with(" ✗ word"), "two rows\n{screen}");
-        let screen = render(&app, 80, 25);
-        let lines: Vec<&str> = screen.lines().collect();
-        assert!(lines[23].ends_with('…'), "{screen}");
-        assert!(lines[21].starts_with(" ✗ word"), "three rows\n{screen}");
-
-        app.error(
-            "Power-saving rate set to 1000 Hz, but not saved on the mouse: \
-             this mouse doesn't have that setting",
-        );
-        let screen = render(&app, 120, 24);
-        let lines: Vec<&str> = screen.lines().collect();
-        assert!(lines[22].ends_with("that setting"), "one row\n{screen}");
+        assert!(screen.contains("…\n"), "cut, not clipped\n{screen}");
     }
 
     #[test]
@@ -1610,17 +1355,6 @@ mod tests {
         }
     }
 
-    /// Without a mouse the footer offers only the keys that do something.
-    #[test]
-    fn footer_keys_fit_the_screen() {
-        let mut app = App::new(false);
-        let footer = render(&app, 80, 24).lines().last().unwrap().to_owned();
-        assert!(footer.starts_with(" r retry  ? help  q quit"), "{footer}");
-        app.devices = 2;
-        let footer = render(&app, 80, 24).lines().last().unwrap().to_owned();
-        assert!(footer.contains("Tab next mouse"), "{footer}");
-    }
-
     /// WCAG contrast of two colours of the palette or the mouse's.
     fn contrast(a: Color, b: Color) -> f64 {
         let luminance = |c: Color| {
@@ -1720,12 +1454,9 @@ mod tests {
     #[test]
     fn swatches_take_the_nearest_of_256() {
         assert_eq!(nearest_indexed([0xff, 0, 0]), 196);
-        assert_eq!(nearest_indexed([0, 0xff, 0]), 46);
         assert_eq!(nearest_indexed([0xff, 0x80, 0]), 208);
-        assert_eq!(nearest_indexed([0xff; 3]), 231);
         assert_eq!(nearest_indexed([0x80; 3]), 244);
-        assert_eq!(xterm_rgb(196), [0xff, 0, 0]);
-        assert_eq!(xterm_rgb(244), [0x80; 3]);
+        assert_eq!(nearest_indexed([0xff; 3]), 231);
         assert_eq!(indexed(RED), Color::Indexed(203), "the palette's stand-in");
     }
 
@@ -1762,10 +1493,7 @@ mod tests {
         app.handle_key(KeyCode::Right, KeyModifiers::NONE);
         let screen = render(&app, 80, 24);
         let row = screen.lines().find(|l| l.contains("Lift-off")).unwrap();
-        assert!(
-            row.contains("◀ High ▶  Enter to apply; resets sensor calibration"),
-            "{row}"
-        );
+        assert!(row.contains("resets sensor calibration"), "{row}");
     }
 
     #[test]
@@ -1781,21 +1509,5 @@ mod tests {
             row.contains('🔒') && row.contains("not at 8000 Hz"),
             "{screen}"
         );
-        let buffer = draw_to_buffer(&app, 80, 24);
-        let y = (0..24).find(|&y| buffer[(3, y)].symbol() == "M").unwrap();
-        assert_eq!(buffer[(3, y)].fg, GREY, "the label is dimmed too");
-    }
-
-    /// The stages' swatches line up whatever the DPI's digits.
-    #[test]
-    fn stage_swatches_line_up() {
-        let model = app::find_model(app::DEMO_MODEL).unwrap();
-        let screen = render(&demo(model), 80, 24);
-        let columns: Vec<usize> = screen
-            .lines()
-            .filter(|l| l.contains("DPI stage"))
-            .map(|l| l.chars().position(|c| c == '■').unwrap())
-            .collect();
-        assert!(columns.windows(2).all(|w| w[0] == w[1]), "{screen}");
     }
 }

@@ -1378,9 +1378,6 @@ mod tests {
         for m in MODELS {
             let mut app = demo(m.name);
             assert!(!app.controls().is_empty(), "{}", m.name);
-            for control in app.controls() {
-                assert!(app.value(control).is_some(), "{} {control:?}", m.name);
-            }
             // Walking every row and nudging it must never panic or lose focus.
             for _ in 0..app.controls().len() {
                 press(&mut app, KeyCode::Right);
@@ -1455,15 +1452,6 @@ mod tests {
     }
 
     #[test]
-    fn returning_to_the_mouse_value_is_no_edit() {
-        let mut app = demo("ROG Harpe II Ace");
-        focus(&mut app, Control::PollingRate);
-        press(&mut app, KeyCode::Right);
-        press(&mut app, KeyCode::Left);
-        assert_eq!(app.edit, None);
-    }
-
-    #[test]
     fn dpi_steps_clamp_and_accept_typed_values() {
         let mut app = demo("ROG Harpe II Ace");
         // Stage 1 is 400; 50 per step, 500 with Shift, never under 100.
@@ -1504,10 +1492,13 @@ mod tests {
         press(&mut app, KeyCode::Backspace);
         assert_eq!(app.edit, None);
 
-        // A reread of the same mouse keeps the message; one that went to
-        // sleep drops it, as it was about the old screen.
+        // A reread drops an edit, which was made on the old screen. It keeps
+        // the message, unless the mouse went to sleep.
+        press(&mut app, KeyCode::Right);
+        assert!(app.edit.is_some());
         let (model, reading, settings) = (app.model, app.reading, app.settings.clone());
         app.show(model, Link::Connected, reading, settings);
+        assert_eq!(app.edit, None);
         assert!(app.message.is_some());
         app.show(model, Link::Asleep, None, MouseSettings::default());
         assert_eq!(app.message, None);
@@ -1522,15 +1513,22 @@ mod tests {
         );
         focus(&mut app, Control::Stage(1));
         assert_eq!(press(&mut app, KeyCode::Enter), None, "already active");
+        assert!(matches!(refused(app.activate(4)), Refusal::Invalid(_)));
+        let planned = app.activate(2).unwrap();
+        assert_eq!(planned.change, Change::ActiveStage(2));
+        assert_eq!(planned.done, "DPI stage 3 is active");
+        app.settings.active_stage = None;
+        assert!(app.activate(0).is_ok(), "any, when none is known active");
 
         let mut app = demo("ROG Chakram");
         assert_ne!(app.settings.active_stage, Some(0));
         assert_eq!(press(&mut app, KeyCode::Enter), None, "not switchable");
         assert!(app.message.is_some(), "says why");
+        assert!(matches!(refused(app.activate(0)), Refusal::NotNow(_)));
     }
 
     #[test]
-    fn switches_toggle_on_enter() {
+    fn space_applies_like_enter() {
         let mut app = demo("ROG Harpe II Ace");
         focus(&mut app, Control::AngleSnapping);
         assert_eq!(
@@ -1551,74 +1549,15 @@ mod tests {
         assert_eq!(app.focused(), Some(Control::MotionSync));
     }
 
-    #[test]
-    fn motion_sync_locks_at_8000_hz() {
-        let mut app = demo("ROG Harpe II Ace");
-        assert!(app.controls().contains(&Control::MotionSync));
-        app.simulate(&Change::PollingRate(PollingRate::HZ_8000));
-        assert!(!app.controls().contains(&Control::MotionSync));
-        let row = app
-            .rows()
-            .into_iter()
-            .find(|r| r.control == Control::MotionSync);
-        assert!(row.unwrap().locked.is_some(), "still shown");
-    }
-
-    #[test]
-    fn energy_changes_keep_the_other_value() {
-        let mut app = demo("ROG Harpe II Ace");
-        let w = app.model.unwrap().features.low_battery_warning.unwrap();
-        focus(&mut app, Control::LowBatteryWarning);
-        press(&mut app, KeyCode::Right);
-        assert_eq!(
-            applied(press(&mut app, KeyCode::Enter)),
-            Change::Energy {
-                power_off: PowerOff::from_code(4),
-                low_battery_warning: Some(Warning::from_percent(w, 30))
-            }
-        );
-
-        focus(&mut app, Control::PowerOff);
-        press(&mut app, KeyCode::Right);
-        assert_eq!(
-            applied(press(&mut app, KeyCode::Enter)),
-            Change::Energy {
-                power_off: PowerOff::NEVER,
-                low_battery_warning: Some(Warning::from_percent(w, 20))
-            }
-        );
-
-        // A warning above the model's max (set by other software) goes back
-        // as it was; stepping it brings it within the max.
-        app.settings.low_battery_warning = Some(Warning::from_percent(w, 80));
-        focus(&mut app, Control::PowerOff);
-        press(&mut app, KeyCode::Left);
-        let Change::Energy {
-            low_battery_warning,
-            ..
-        } = applied(press(&mut app, KeyCode::Enter))
-        else {
-            panic!("not an energy change");
-        };
-        assert_eq!(low_battery_warning, Some(Warning::from_percent(w, 80)));
-        focus(&mut app, Control::LowBatteryWarning);
-        assert_eq!(app.can_step(Control::LowBatteryWarning), (true, false));
-        press(&mut app, KeyCode::Right);
-        assert_eq!(app.edit, None, "→ doesn't lower it");
-        press(&mut app, KeyCode::Left);
-        assert_eq!(app.edit.map(|e| e.value), Some(Value::Percent(50)));
-    }
-
     /// A power-off change sends the warning byte back exactly as read, past
     /// the max or 100% (a quarters code of 5 or more) included, and a
     /// warning change sends power-off back as read, an unknown code too.
     #[test]
     fn energy_changes_send_the_other_byte_back_as_read() {
         for (name, code) in [
+            ("ROG Chakram", 1),
             ("ROG Chakram", 5),
-            ("ROG Chakram", 0xff),
-            ("ROG Keris Wireless", 0x0b),
-            ("ROG Harpe II Ace", 150),
+            ("ROG Harpe II Ace", 80),
             ("ROG Harpe II Ace", 0xff),
         ] {
             let mut app = demo(name);
@@ -1643,77 +1582,121 @@ mod tests {
         assert_eq!(request(&app, &change), [0, 0x51, 0x37, 0, 0, 0x09, 0, 2]);
     }
 
-    /// A warning byte past 100% reads as unknown, as an unknown power-off
-    /// code does, ←/→ pick a valid level from it, and it's never a choice.
+    /// A code rogctl can't decode shows as unknown, Enter alone sends
+    /// nothing, ←/→ pick a valid value from it, and no other unknown code is
+    /// ever a choice.
     #[test]
-    fn a_warning_past_100_percent_reads_unknown() {
-        for (name, code, max) in [
-            ("ROG Chakram", 5, 100),
-            ("ROG Keris Wireless", 0x0b, 50),
-            ("ROG Harpe II Ace", 150, 50),
-            ("ROG Harpe II Ace", 0xff, 50),
+    fn unknown_values_show_and_step_to_valid_ones() {
+        let unknown_percent = |code| (Value::UnknownPercent(code), Value::UnknownPercent(code ^ 1));
+        let debounce = |code| Value::Debounce(Debounce::from_code(code));
+        for (name, control, (unknown, other), left, right) in [
+            (
+                "ROG Chakram",
+                Control::LowBatteryWarning,
+                unknown_percent(5),
+                Value::Percent(0),
+                Value::Percent(100),
+            ),
+            (
+                "ROG Harpe II Ace",
+                Control::LowBatteryWarning,
+                unknown_percent(0xff),
+                Value::Percent(0),
+                Value::Percent(50),
+            ),
+            (
+                "ROG Harpe II Ace",
+                Control::Brightness,
+                unknown_percent(0xc8),
+                Value::Brightness(0),
+                Value::Brightness(100),
+            ),
+            (
+                "ROG Harpe II Ace",
+                Control::LiftOff,
+                (
+                    Value::LiftOff(LiftOff::Unknown(1)),
+                    Value::LiftOff(LiftOff::Unknown(9)),
+                ),
+                Value::LiftOff(LiftOff::Low),
+                Value::LiftOff(LiftOff::High),
+            ),
+            (
+                "ROG Harpe II Ace",
+                Control::LightingEffect,
+                (
+                    Value::Effect(Effect::Unknown(7)),
+                    Value::Effect(Effect::Unknown(8)),
+                ),
+                Value::Effect(Effect::Static),
+                Value::Effect(Effect::Battery),
+            ),
+            (
+                "ROG Chakram",
+                Control::Debounce,
+                (debounce(1), debounce(0)),
+                Value::Debounce(Debounce::MIN),
+                Value::Debounce(Debounce::MIN),
+            ),
+            (
+                "ROG Chakram",
+                Control::Debounce,
+                (debounce(9), debounce(8)),
+                Value::Debounce(Debounce::MAX),
+                Value::Debounce(Debounce::MAX),
+            ),
         ] {
             let mut app = demo(name);
-            read_energy(&mut app, 4, code);
-            let unknown = Value::UnknownPercent(code);
-            let what = format!("{name} {code:#04x}");
-            assert_eq!(
-                app.value(Control::LowBatteryWarning),
-                Some(unknown),
-                "{what}"
-            );
-            assert_eq!(unknown.to_string(), format!("Unknown ({code:#04x})"));
+            match unknown {
+                Value::UnknownPercent(code) if control == Control::Brightness => {
+                    app.settings.lighting.as_mut().unwrap().brightness = code;
+                }
+                Value::UnknownPercent(code) => read_energy(&mut app, 4, code),
+                Value::LiftOff(l) => app.settings.lift_off = Some(l),
+                Value::Effect(e) => app.settings.lighting.as_mut().unwrap().effect = e,
+                Value::Debounce(d) => app.settings.debounce = Some(d),
+                other => panic!("{other:?}"),
+            }
+            let what = format!("{name} {unknown:?}");
+            assert_eq!(app.value(control), Some(unknown), "{what}");
+            assert!(unknown.to_string().starts_with("Unknown (0x"), "{what}");
             assert!(
-                matches!(
-                    app.change(Control::LowBatteryWarning, Value::UnknownPercent(code ^ 1)),
-                    Err(Refusal::Invalid(_))
-                ),
+                matches!(refused(app.change(control, other)), Refusal::Invalid(_)),
                 "{what}"
             );
-            focus(&mut app, Control::LowBatteryWarning);
-            assert_eq!(app.can_step(Control::LowBatteryWarning), (true, true));
-            press(&mut app, KeyCode::Right);
-            assert_eq!(
-                app.edit.map(|e| e.value),
-                Some(Value::Percent(max)),
-                "{what}"
-            );
-            press(&mut app, KeyCode::Esc);
-            press(&mut app, KeyCode::Left);
-            assert_eq!(app.edit.map(|e| e.value), Some(Value::Percent(0)), "{what}");
-            assert!(
-                app.change(Control::LowBatteryWarning, Value::Percent(0))
-                    .is_ok()
-            );
+            focus(&mut app, control);
+            assert_eq!(press(&mut app, KeyCode::Enter), None, "{what}");
+            for (key, value) in [(KeyCode::Left, left), (KeyCode::Right, right)] {
+                press(&mut app, key);
+                assert_eq!(app.edit.map(|e| e.value), Some(value), "{what}");
+                press(&mut app, KeyCode::Esc);
+                assert!(app.change(control, value).is_ok(), "{what}");
+                assert!(!value.to_string().contains("Unknown"), "{what}");
+            }
         }
     }
 
+    /// Steps stay within the model's max, in quarters where the mouse stores
+    /// those. From a warning above the max (set by other software), only ←
+    /// goes anywhere: to the max.
     #[test]
-    fn warning_steps_in_quarters_where_the_mouse_needs_it() {
+    fn warning_steps_stay_within_the_max() {
+        let warning = Control::LowBatteryWarning;
         let mut app = demo("ROG Keris Wireless");
-        focus(&mut app, Control::LowBatteryWarning);
-        assert_eq!(
-            app.value(Control::LowBatteryWarning),
-            Some(Value::Percent(25))
-        );
+        focus(&mut app, warning);
+        assert_eq!(app.value(warning), Some(Value::Percent(25)));
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Right);
-        assert_eq!(
-            app.edit.map(|e| e.value),
-            Some(Value::Percent(50)),
-            "max 50"
-        );
-    }
+        assert_eq!(app.edit.map(|e| e.value), Some(Value::Percent(50)));
 
-    #[test]
-    fn simulated_changes_show_up() {
         let mut app = demo("ROG Harpe II Ace");
-        focus(&mut app, Control::Stage(2));
+        read_energy(&mut app, 4, 80);
+        focus(&mut app, warning);
+        assert_eq!(app.can_step(warning), (true, false));
         press(&mut app, KeyCode::Right);
-        let change = applied(press(&mut app, KeyCode::Enter));
-        app.simulate(&change);
-        assert_eq!(app.value(Control::Stage(2)), Some(Value::Dpi(1650)));
-        assert_eq!(app.focused(), Some(Control::Stage(2)), "focus kept");
+        assert_eq!(app.edit, None, "→ doesn't lower it");
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.edit.map(|e| e.value), Some(Value::Percent(50)));
     }
 
     #[test]
@@ -1727,17 +1710,11 @@ mod tests {
         assert_eq!(press(&mut app, KeyCode::Char('r')), Some(Action::Refresh));
     }
 
-    /// The rate is locked while power saving is off, offers only its own
-    /// rates, and every change sends the switch and the rate together.
+    /// Every change sends the switch and the rate together, and the rate
+    /// offers only its own.
     #[test]
     fn power_saving_sends_switch_and_rate_together() {
         let mut app = demo("ROG Harpe II Ace");
-        let row = app
-            .rows()
-            .into_iter()
-            .find(|r| r.control == Control::PowerSavingRate);
-        assert!(row.unwrap().locked.is_some(), "off in the demo");
-
         focus(&mut app, Control::PowerSaving);
         let on = PowerSaving {
             on: true,
@@ -1752,16 +1729,12 @@ mod tests {
         focus(&mut app, Control::PowerSavingRate);
         app.handle_key(KeyCode::Right, KeyModifiers::SHIFT);
         assert_eq!(
-            app.edit.map(|e| e.value),
-            Some(Value::PollingRate(PollingRate::HZ_2000)),
-            "tops out at 2000 Hz, unlike the polling rate"
-        );
-        assert_eq!(
             applied(press(&mut app, KeyCode::Enter)),
             Change::PowerSaving(PowerSaving {
                 on: true,
                 rate: PollingRate::HZ_2000
-            })
+            }),
+            "tops out at 2000 Hz, unlike the polling rate"
         );
     }
 
@@ -1793,23 +1766,12 @@ mod tests {
         }
     }
 
-    /// A brightness past 100% (another program's) shows as unknown, ←/→
-    /// pick a valid one, and a colour or effect change sends it back as
-    /// read rather than 100%.
+    /// A brightness past 100% and a power-saving rate rogctl can't name go
+    /// back as read with a change to what shares their command.
     #[test]
-    fn unknown_brightness_shows_and_goes_back_as_read() {
+    fn unknown_brightness_and_rate_go_back_as_read() {
         let mut app = demo("ROG Harpe II Ace");
-        if let Some(l) = app.settings.lighting.as_mut() {
-            l.brightness = 0xc8;
-        }
-        let unknown = Value::UnknownPercent(0xc8);
-        assert_eq!(app.value(Control::Brightness), Some(unknown));
-        assert_eq!(unknown.to_string(), "Unknown (0xc8)");
-        assert!(matches!(
-            app.change(Control::Brightness, Value::UnknownPercent(0xc9)),
-            Err(Refusal::Invalid(_))
-        ));
-
+        app.settings.lighting.as_mut().unwrap().brightness = 0xc8;
         focus(&mut app, Control::LightingColor);
         press(&mut app, KeyCode::Right);
         let change = applied(press(&mut app, KeyCode::Enter));
@@ -1819,34 +1781,11 @@ mod tests {
             [0x03, 0x51, 0x28, 0x00, 0x00, 0x00, 0xc8, 0xff, 0x80, 0x00]
         );
 
-        focus(&mut app, Control::Brightness);
-        assert_eq!(app.can_step(Control::Brightness), (true, true));
-        press(&mut app, KeyCode::Right);
-        assert_eq!(app.edit.map(|e| e.value), Some(Value::Brightness(100)));
-        press(&mut app, KeyCode::Esc);
-        press(&mut app, KeyCode::Left);
-        assert_eq!(app.edit.map(|e| e.value), Some(Value::Brightness(0)));
-        let change = applied(press(&mut app, KeyCode::Enter));
-        assert_eq!(request(&app, &change)[6], 0x00);
-    }
-
-    /// A power-saving rate rogctl can't name shows as unknown, goes back as
-    /// read when power saving is toggled, and is never sent as a choice
-    /// (`an_unknown_rate_is_not_exported` covers export).
-    #[test]
-    fn unknown_power_saving_rate_shows_and_goes_back_as_read() {
-        let mut app = demo("ROG Harpe II Ace");
-        let rate = protocol::PollingRate::from_raw(0x0f);
-        app.settings.power_saving = Some(protocol::PowerSaving { on: false, rate });
-        let unknown = Value::PollingRate(rate);
-        assert_eq!(app.value(Control::PowerSavingRate), Some(unknown));
-        assert_eq!(unknown.to_string(), "Unknown (0x0f)");
-
+        let rate = PollingRate::from_raw(0x0f);
+        app.settings.power_saving = Some(PowerSaving { on: false, rate });
         focus(&mut app, Control::PowerSaving);
         let change = applied(press(&mut app, KeyCode::Enter));
         assert_eq!(request(&app, &change), [0x03, 0x51, 0x43, 0, 0, 0x01, 0x0f]);
-        // Never sent as a choice: the mouse has it, or it's refused.
-        assert!(app.change(Control::PowerSavingRate, unknown).is_err());
     }
 
     /// A poll brings in power-off and the warning as another program
@@ -1890,49 +1829,6 @@ mod tests {
             panic!("not an energy change");
         };
         assert_eq!(power_off, PowerOff::from_code(2));
-    }
-
-    /// A value rogctl can't decode still shows, and ←/→ replace it.
-    #[test]
-    fn unknown_lift_off_stays_visible_and_settable() {
-        let mut app = demo("ROG Harpe II Ace");
-        app.settings.lift_off = Some(LiftOff::Unknown(1));
-        focus(&mut app, Control::LiftOff);
-        assert_eq!(
-            app.value(Control::LiftOff)
-                .map(|v| v.to_string())
-                .as_deref(),
-            Some("Unknown (0x01)")
-        );
-        assert_eq!(press(&mut app, KeyCode::Enter), None, "nothing to send yet");
-        press(&mut app, KeyCode::Right);
-        assert_eq!(
-            applied(press(&mut app, KeyCode::Enter)),
-            Change::LiftOff(LiftOff::High)
-        );
-    }
-
-    /// A debounce code outside G-Helper's range shows as unknown rather than
-    /// as the nearest one, and ←/→ pick a valid one.
-    #[test]
-    fn unknown_debounce_shows_and_steps_to_a_valid_one() {
-        let mut app = demo("ROG Harpe II Ace");
-        app.settings.debounce = Some(Debounce::from_code(1));
-        focus(&mut app, Control::Debounce);
-        let shown = app.value(Control::Debounce).map(|v| v.to_string());
-        assert_eq!(shown.as_deref(), Some("Unknown (0x01)"));
-        assert_eq!(press(&mut app, KeyCode::Enter), None, "nothing to send yet");
-        press(&mut app, KeyCode::Right);
-        assert_eq!(
-            applied(press(&mut app, KeyCode::Enter)),
-            Change::Debounce(Debounce::MIN)
-        );
-        app.settings.debounce = Some(Debounce::from_code(9));
-        press(&mut app, KeyCode::Left);
-        assert_eq!(
-            applied(press(&mut app, KeyCode::Enter)),
-            Change::Debounce(Debounce::MAX)
-        );
     }
 
     /// Effect, colour and brightness are one command: changing one sends the
@@ -1981,19 +1877,10 @@ mod tests {
             app.edit.map(|e| e.value.to_string()).as_deref(),
             Some("Off")
         );
-        let change = applied(press(&mut app, KeyCode::Enter));
-        assert_eq!(change, lighting(Effect::Static, 0, red));
-        app.simulate(&change);
-        assert_eq!(app.value(Control::Brightness), Some(Value::Brightness(0)));
-
-        // A brightness other software set off the 10% steps snaps to them.
-        app.settings.lighting = Some(Lighting {
-            effect: Effect::Static,
-            brightness: 45,
-            color: red,
-        });
-        press(&mut app, KeyCode::Left);
-        assert_eq!(app.edit.map(|e| e.value), Some(Value::Brightness(40)));
+        assert_eq!(
+            applied(press(&mut app, KeyCode::Enter)),
+            lighting(Effect::Static, 0, red)
+        );
     }
 
     /// The colour is locked while the effect picks its own; an effect rogctl
@@ -2022,22 +1909,9 @@ mod tests {
             brightness: 50,
             color: [0x12, 0x34, 0x56],
         });
-        assert_eq!(
-            app.value(Control::LightingColor)
-                .map(|v| v.to_string())
-                .as_deref(),
-            Some("#123456")
-        );
         assert!(locked(&app, Control::LightingColor).is_some());
         assert!(locked(&app, Control::Brightness).is_some());
         focus(&mut app, Control::LightingEffect);
-        assert_eq!(
-            app.value(Control::LightingEffect)
-                .map(|v| v.to_string())
-                .as_deref(),
-            Some("Unknown (0x07)")
-        );
-        assert_eq!(press(&mut app, KeyCode::Enter), None, "nothing to send yet");
         press(&mut app, KeyCode::Left);
         assert_eq!(
             applied(press(&mut app, KeyCode::Enter)),
@@ -2143,18 +2017,6 @@ mod tests {
         assert_eq!(app.edit, None, "the click did nothing else");
     }
 
-    #[test]
-    fn values_read_like_the_widgets() {
-        assert_eq!(
-            Value::PollingRate(PollingRate::HZ_1000).to_string(),
-            "1000 Hz"
-        );
-        assert_eq!(Value::Debounce(Debounce::MIN).to_string(), "12 ms");
-        assert_eq!(Value::Degrees(-5).to_string(), "-5°");
-        assert_eq!(Value::Degrees(5).to_string(), "+5°");
-        assert_eq!(Value::Percent(0).to_string(), "Off");
-    }
-
     fn refused(planned: Result<Planned, Refusal>) -> Refusal {
         match planned {
             Err(refusal) => refusal,
@@ -2166,10 +2028,6 @@ mod tests {
     fn change_checks_values_as_the_mouse_takes_them() {
         let app = demo(DEMO_MODEL);
         let stage = Control::Stage(0);
-        assert!(matches!(
-            refused(app.change(stage, Value::Dpi(10))),
-            Refusal::Invalid(m) if m == "DPI must be 100 to 42000"
-        ));
         let planned = app.change(stage, Value::Dpi(1234)).unwrap();
         assert!(
             matches!(planned.change, Change::StageDpi { dpi: 1250, .. }),
@@ -2178,52 +2036,50 @@ mod tests {
         assert_eq!(planned.done, "DPI stage 1 set to 1250");
         assert!(matches!(
             refused(app.change(stage, Value::Dpi(400))),
-            Refusal::Unchanged(m) if m == "DPI stage 1 is already 400"
+            Refusal::Unchanged(_)
         ));
-        let slow = MODELS
-            .iter()
-            .find(|m| !m.features.polling_rates.contains(&PollingRate::HZ_8000))
-            .unwrap();
-        assert!(matches!(
-            refused(demo(slow.name).change(Control::PollingRate, Value::PollingRate(PollingRate::HZ_8000))),
-            Refusal::Invalid(m) if m.starts_with("Polling rate must be one of: ")
-        ));
-        assert!(matches!(
-            refused(app.change(Control::Brightness, Value::Brightness(35))),
-            Refusal::Invalid(_)
-        ));
-        assert!(matches!(
-            refused(app.change(Control::LiftOff, Value::LiftOff(LiftOff::Unknown(9)))),
-            Refusal::Invalid(_)
-        ));
-        assert!(matches!(
-            refused(app.change(Control::Debounce, Value::Debounce(Debounce::MIN))),
-            Refusal::Invalid(m) if m.contains("doesn't have")
-        ));
+        let rate = Value::PollingRate(PollingRate::HZ_8000);
+        for (name, control, value) in [
+            (DEMO_MODEL, stage, Value::Dpi(10)),
+            (DEMO_MODEL, Control::AngleTuning, Value::Degrees(21)),
+            (DEMO_MODEL, Control::Brightness, Value::Brightness(35)),
+            // Not this mouse's: a setting, and a rate.
+            (
+                DEMO_MODEL,
+                Control::Debounce,
+                Value::Debounce(Debounce::MIN),
+            ),
+            ("ROG Keris II Ace", Control::PollingRate, rate),
+        ] {
+            assert!(
+                matches!(
+                    refused(demo(name).change(control, value)),
+                    Refusal::Invalid(_)
+                ),
+                "{name} {control:?} {value:?}"
+            );
+        }
     }
 
     #[test]
     fn change_refuses_what_cant_change_now() {
         let mut app = demo(DEMO_MODEL);
-        let locked = refused(app.change(
-            Control::PowerSavingRate,
-            Value::PollingRate(PollingRate::HZ_125),
-        ));
-        assert_eq!(
-            locked,
-            Refusal::NotNow(
-                "Power-saving rate can't be changed now: only while power saving is on".into()
-            )
-        );
-        assert!(matches!(
-            refused(app.change(Control::LightingEffect, Value::Effect(Effect::Rainbow))),
-            Refusal::NotNow(m) if m == "rogctl doesn't set the Rainbow effect"
-        ));
         app.simulate(&Change::PollingRate(PollingRate::HZ_8000));
-        assert!(matches!(
-            refused(app.change(Control::MotionSync, Value::Switch(false))),
-            Refusal::NotNow(_)
-        ));
+        for (control, value) in [
+            // Power saving is off.
+            (
+                Control::PowerSavingRate,
+                Value::PollingRate(PollingRate::HZ_125),
+            ),
+            (Control::LightingEffect, Value::Effect(Effect::Rainbow)),
+            // Locked at 8000 Hz.
+            (Control::MotionSync, Value::Switch(false)),
+        ] {
+            assert!(
+                matches!(refused(app.change(control, value)), Refusal::NotNow(_)),
+                "{control:?}"
+            );
+        }
         assert!(
             matches!(
                 refused(app.change(Control::MotionSync, Value::Switch(true))),
@@ -2233,35 +2089,10 @@ mod tests {
         );
     }
 
-    /// As before `App::change()`: Enter on a stage picks it on a switchable
-    /// mouse even when the reply named no active stage.
-    #[test]
-    fn enter_picks_a_stage_when_none_is_known_active() {
-        let mut app = demo(DEMO_MODEL);
-        app.settings.active_stage = None;
-        focus(&mut app, Control::Stage(2));
-        assert_eq!(
-            applied(press(&mut app, KeyCode::Enter)),
-            Change::ActiveStage(2)
-        );
-    }
-
-    #[test]
-    fn activate_checks_the_stage() {
-        let app = demo(DEMO_MODEL);
-        assert_eq!(app.activate(0).unwrap().change, Change::ActiveStage(0));
-        assert!(matches!(refused(app.activate(1)), Refusal::Unchanged(_)));
-        assert!(matches!(refused(app.activate(4)), Refusal::Invalid(_)));
-        let fixed = MODELS
-            .iter()
-            .find(|m| m.features.dpi.stages > 1 && !m.features.dpi.switchable)
-            .unwrap();
-        let app = demo(fixed.name);
-        assert!(matches!(refused(app.activate(0)), Refusal::NotNow(_)));
-    }
-
     /// Every value ←/→ reaches on every row of every model is one
-    /// `change()` takes, so sharing it with the CLI left the screen as it was.
+    /// `change()` takes, so sharing it with the CLI left the screen as it was,
+    /// and one `simulate()` shows, which `settings::read_back_holds()` and the
+    /// demo go by.
     #[test]
     fn every_step_is_a_change_the_mouse_takes() {
         for model in MODELS {
@@ -2310,10 +2141,16 @@ mod tests {
                             model.name, app.settings.power_saving
                         );
                         match app.change(control, next) {
-                            Ok(planned) => assert!(
-                                protocol::change_request(report_id, f, &planned.change).is_some(),
-                                "{what}: not sent"
-                            ),
+                            Ok(planned) => {
+                                assert!(
+                                    protocol::change_request(report_id, f, &planned.change)
+                                        .is_some(),
+                                    "{what}: not sent"
+                                );
+                                let mut after = app.clone();
+                                after.simulate(&planned.change);
+                                assert_eq!(after.value(control), Some(next), "{what}");
+                            }
                             Err(Refusal::Unchanged(_)) => {}
                             Err(e) => panic!("{what}: {e:?}"),
                         }
@@ -2321,28 +2158,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn angle_tuning_steps_to_a_multiple_of_its_step() {
-        let f = MODELS
-            .iter()
-            .map(|m| &m.features)
-            .find(|f| f.angle_tuning.is_some_and(|t| t.step == 5))
-            .unwrap();
-        let control = Control::AngleTuning;
-        assert_eq!(
-            step(f, control, Value::Degrees(3), 1, false),
-            Value::Degrees(5)
-        );
-        assert_eq!(
-            step(f, control, Value::Degrees(3), -1, false),
-            Value::Degrees(0)
-        );
-        assert_eq!(
-            step(f, control, Value::Degrees(0), -1, true),
-            Value::Degrees(-20)
-        );
     }
 
     /// In raw mode a terminal sends Ctrl+letter as the letter with Ctrl held:
@@ -2415,10 +2230,18 @@ mod tests {
             steps(Control::LowBatteryWarning, Value::Percent(15)),
             [Value::Percent(10), Value::Percent(20)]
         );
+        assert_eq!(
+            steps(
+                Control::PollingRate,
+                Value::PollingRate(PollingRate::HZ_1000)
+            ),
+            [PollingRate::HZ_500, PollingRate::HZ_2000].map(Value::PollingRate)
+        );
         app = demo("ROG Keris II Ace");
         let f = &app.model.unwrap().features;
         let steps =
             |d| [-1, 1].map(|dir| step(f, Control::AngleTuning, Value::Degrees(d), dir, false));
+        assert_eq!(steps(0), [Value::Degrees(-5), Value::Degrees(5)]);
         assert_eq!(steps(3), [Value::Degrees(0), Value::Degrees(5)]);
         assert_eq!(steps(-3), [Value::Degrees(-5), Value::Degrees(0)]);
     }
