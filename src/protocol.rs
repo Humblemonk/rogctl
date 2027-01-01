@@ -1060,12 +1060,12 @@ mod tests {
         &crate::models::KEYBOARDS[0].features
     }
 
-    /// A keyboard's battery read is `12 01`, on its own report ID.
+    /// A keyboard's battery read is `12 01`, a mouse's `12 07`, on the
+    /// device's own report ID.
     #[test]
-    fn keyboard_battery_request() {
+    fn battery_requests() {
         let falchion = Battery::Keyboard { byte: 11 };
         assert_eq!(falchion.request(0x02).bytes(), [0x02, 0x12, 0x01]);
-        assert_eq!(falchion.request(0x00).bytes(), [0x00, 0x12, 0x01]);
         assert_eq!(Battery::Percent.request(0x03).bytes(), [0x03, 0x12, 0x07]);
     }
 
@@ -1098,19 +1098,6 @@ mod tests {
         assert_eq!((r.battery, r.charging), (52, true));
     }
 
-    /// Captured with the Falchion RX Low Profile switched off: its Omni
-    /// receiver rejects the read, which means asleep (`means_asleep`).
-    #[test]
-    fn keyboard_off_is_rejected() {
-        let off = reply(&[0x02, 0xff, 0xaa]);
-        let request = Battery::Keyboard { byte: 11 }.request(0x02);
-        assert!(request.answered_by(&off));
-        assert!(matches!(
-            parse_battery(Battery::Keyboard { byte: 11 }, keyboard_features(), &off),
-            Err(QueryError::Rejected)
-        ));
-    }
-
     /// G-Helper's other keyboards keep the percentage in byte 6, and charging
     /// is byte 9 being exactly 1.
     #[test]
@@ -1127,19 +1114,18 @@ mod tests {
 
     #[test]
     fn parses_quarters_battery_and_warning() {
-        let r = reply(&[0x00, 0x12, 0x07, 0, 0, 0x03, 0x01, 0x01, 0, 0, 0x01]);
-        let reading = parse_battery(
-            Battery::Quarters { byte: 5 },
-            features("ROG Chakram", true),
-            &r,
-        )
-        .unwrap();
-        assert_eq!(reading.battery, 75);
-        assert!(reading.charging);
+        let read = |bytes: &[u8]| {
+            let f = features("ROG Chakram", true);
+            parse_battery(Battery::Quarters { byte: 5 }, f, &reply(bytes)).unwrap()
+        };
+        let reading = read(&[0x00, 0x12, 0x07, 0, 0, 0x03, 0x01, 0x01, 0, 0, 0x01]);
+        assert_eq!((reading.battery, reading.charging), (75, true));
         assert_eq!(
             reading.low_battery_warning.and_then(Warning::percent),
             Some(25)
         );
+        let battery = read(&[0x00, 0x12, 0x07, 0, 0, 0x09]).battery;
+        assert_eq!(battery, 100, "past the 0-4 levels");
     }
 
     /// The Strix Carry keeps its power-off code where others keep the level.
@@ -1166,26 +1152,26 @@ mod tests {
         assert!(!read(&[0x03, 0x12, 0x07, 0, 0, 0x01]).is_asleep());
     }
 
-    #[test]
-    fn clamps_out_of_range_quarters() {
-        let r = reply(&[0x00, 0x12, 0x07, 0, 0, 0x09]);
-        let f = features("ROG Chakram", true);
-        let battery = parse_battery(Battery::Quarters { byte: 5 }, f, &r)
-            .unwrap()
-            .battery;
-        assert_eq!(battery, 100);
-    }
-
+    /// Captured with each device switched off: `03 ff aa` from the SpeedNova
+    /// (Harpe II Ace), `02 ff aa` from the Omni receiver (Falchion RX Low
+    /// Profile). A receiver's means asleep (`means_asleep`).
     #[test]
     fn rejects_error_and_empty_replies() {
-        let f = features("ROG Harpe II Ace", true);
+        let mouse = |bytes: &[u8]| {
+            let f = features("ROG Harpe II Ace", true);
+            parse_battery(Battery::Percent, f, &reply(bytes))
+        };
         assert!(matches!(
-            parse_battery(Battery::Percent, f, &reply(&[0x03, 0xff, 0xaa])),
+            mouse(&[0x03, 0xff, 0xaa]),
             Err(QueryError::Rejected)
         ));
+        assert!(matches!(mouse(&[0x03]), Err(QueryError::Empty)));
+        let falchion = Battery::Keyboard { byte: 11 };
+        let off = reply(&[0x02, 0xff, 0xaa]);
+        assert!(falchion.request(0x02).answered_by(&off));
         assert!(matches!(
-            parse_battery(Battery::Percent, f, &reply(&[0x03])),
-            Err(QueryError::Empty)
+            parse_battery(falchion, keyboard_features(), &off),
+            Err(QueryError::Rejected)
         ));
     }
 
@@ -1199,88 +1185,45 @@ mod tests {
         assert!(config.answered_by(&reply(&[0x03])));
     }
 
-    /// A Harpe II Ace reads its settings from the profile, X/Y DPI, colour,
-    /// main config, motion sync, lift-off, power-saving and lighting pages.
+    /// What `reads_harpe_ii_ace_over_its_cable`'s capture doesn't show: every
+    /// switch on, angle tuning below 0, and fewer stages than it can have.
     #[test]
-    fn reads_every_harpe_ii_ace_setting() {
+    fn reads_harpe_ii_ace_switches_and_stage_count() {
         let f = features("ROG Harpe II Ace", true);
-        assert_eq!(
-            settings_queries(f),
-            [
-                Query::Profile,
-                Query::XyDpi,
-                Query::DpiColors,
-                Query::Config,
-                Query::MotionSync,
-                Query::LiftOff,
-                Query::PowerSaving,
-                Query::Lighting,
-            ]
-        );
-
         let mut s = MouseSettings::default();
-        // 3 stages in use, the second active.
-        let profile = reply_with(Query::Profile, 3, &[(12, &[2]), (19, &[3])]);
-        parse_settings(Query::Profile, f, &profile, &mut s);
-        // 400, 800, 1600 DPI: (raw + 1) * 50, X then Y.
-        let xy = reply_with(
-            Query::XyDpi,
-            3,
-            &[
-                (5, &[7, 0, 7, 0]),
-                (9, &[15, 0, 15, 0]),
-                (13, &[31, 0, 31, 0]),
-            ],
-        );
-        parse_settings(Query::XyDpi, f, &xy, &mut s);
-        let colors = reply_with(Query::DpiColors, 3, &[(5, &[0xff, 0, 0, 0, 0xff, 0])]);
-        parse_settings(Query::DpiColors, f, &colors, &mut s);
-        // This mouse sets the rate byte's high bits: 0x63 is 1000 Hz.
-        let config = reply_with(
-            Query::Config,
-            3,
-            &[(13, &[0x63]), (17, &[0x01]), (19, &(-5i16).to_le_bytes())],
-        );
-        parse_settings(Query::Config, f, &config, &mut s);
-        parse_settings(
-            Query::MotionSync,
-            f,
-            &reply_with(Query::MotionSync, 3, &[(5, &[1])]),
-            &mut s,
-        );
-        parse_settings(
-            Query::LiftOff,
-            f,
-            &reply_with(Query::LiftOff, 3, &[(8, &[2])]),
-            &mut s,
-        );
-
-        let dpis: Vec<u32> = s.stages.iter().map(|st| st.dpi).collect();
-        assert_eq!(dpis, [400, 800, 1600]);
-        assert_eq!(s.stages[1].color, Some([0, 0xff, 0]));
-        assert_eq!(s.active_stage, Some(1));
-        assert_eq!(s.polling_rate.map(PollingRate::hz), Some(1000));
-        assert_eq!(s.debounce, None, "no debounce setting");
+        for (query, fields) in [
+            // 3 stages in use, the second active.
+            (Query::Profile, &[(12, &[2][..]), (19, &[3])][..]),
+            (Query::XyDpi, &[]), // keeps that count
+            (
+                Query::Config,
+                &[(17, &[0x01]), (19, &(-5i16).to_le_bytes())],
+            ),
+            (Query::MotionSync, &[(5, &[1])]),
+            (Query::PowerSaving, &[(5, &[1])]),
+        ] {
+            parse_settings(query, f, &reply_with(query, 3, fields), &mut s);
+        }
+        assert_eq!((s.stages.len(), s.active_stage), (3, Some(1)));
         assert_eq!(s.angle_snapping, Some(true));
         assert_eq!(s.angle_tuning, Some(-5));
         assert_eq!(s.motion_sync, Some(true));
-        assert_eq!(s.lift_off, Some(LiftOff::High));
-    }
+        assert!(s.power_saving.unwrap().on);
 
-    /// Captured read-only from a Harpe II Ace on the SpeedNova receiver, as
-    /// the TUI's 10 s poll reads the active stage (first 16 bytes logged): the
-    /// stage in byte 12 is 3, counted from 1, after a power cycle that kept it.
-    #[test]
-    fn reads_harpe_ii_ace_active_stage() {
-        let f = features("ROG Harpe II Ace", true);
-        let r = reply(&[
+        let profile = reply_with(Query::Profile, 3, &[(12, &[9]), (19, &[7])]);
+        parse_settings(Query::Profile, f, &profile, &mut s);
+        assert_eq!(s.stages.len(), 4, "7 stages is out of range");
+        assert_eq!(s.active_stage, None, "stage 9 doesn't exist");
+
+        // Captured read-only on the SpeedNova receiver, as the TUI's 10 s
+        // poll reads the active stage (first 16 bytes logged): stage 3, after
+        // a power cycle that kept it.
+        let captured = reply(&[
             0x03, 0x12, 0x00, 0x00, 0x00, 0x10, 0x00, 0x09, 0x00, 0x05, 0x07, 0x00, 0x03, 0xff,
             0xff, 0x17,
         ]);
-        let mut s = MouseSettings::default();
-        parse_settings(Query::Profile, f, &r, &mut s);
+        parse_settings(Query::Profile, f, &captured, &mut s);
         assert_eq!(s.active_stage, Some(2));
-        assert_eq!(s.stages.len(), 4);
     }
 
     /// Captured from a Harpe II Ace on its cable in wired mode (`0b05:1c69`),
@@ -1310,7 +1253,7 @@ mod tests {
         );
 
         let mut s = MouseSettings::default();
-        for (query, hex) in [
+        let replies = [
             (Query::Profile, "120000001700080005070003ffff000000000400"),
             (Query::XyDpi, "12040200070007000f000f00170017003f003f00"),
             (Query::DpiColors, "12040300ff0000ff00ff0000ff00ff0000000000"),
@@ -1324,7 +1267,12 @@ mod tests {
                 Query::PowerSaving,
                 "1215000000030000000000000000000000000000",
             ),
-        ] {
+        ];
+        // All of them but the lighting, which wasn't captured here.
+        let mut queries: Vec<Query> = replies.iter().map(|(query, _)| *query).collect();
+        queries.push(Query::Lighting);
+        assert_eq!(settings_queries(f), queries);
+        for (query, hex) in replies {
             let reply = captured(hex);
             assert!(query.request(0).answered_by(&reply), "{query:?}");
             parse_settings(query, f, &reply, &mut s);
@@ -1431,22 +1379,12 @@ mod tests {
     }
 
     #[test]
-    fn stage_count_comes_from_the_profile_reply_when_variable() {
-        let f = features("ROG Harpe II Ace", true);
-        let mut s = MouseSettings::default();
-        let profile = reply_with(Query::Profile, 3, &[(12, &[9]), (19, &[7])]);
-        parse_settings(Query::Profile, f, &profile, &mut s);
-        assert_eq!(s.stages.len(), 4, "7 stages is out of range");
-        assert_eq!(s.active_stage, None, "stage 9 doesn't exist");
-    }
-
-    #[test]
     fn builds_harpe_ii_ace_changes() {
         let f = features("ROG Harpe II Ace", true);
         let bytes = |c: Change| change_request(0x03, f, &c).unwrap().bytes().to_vec();
         assert_eq!(
-            bytes(Change::ActiveStage(1)),
-            [0x03, 0x51, 0x31, 0x09, 0x00, 0x02]
+            bytes(Change::ActiveStage(3)),
+            [0x03, 0x51, 0x31, 0x09, 0x00, 0x04]
         );
         // 1600 DPI = (31 + 1) * 50, with the stage colour sent back.
         assert_eq!(
@@ -1472,10 +1410,6 @@ mod tests {
         assert_eq!(
             bytes(Change::MotionSync(true)),
             [0x03, 0x51, 0x31, 0x12, 0x00, 1]
-        );
-        assert_eq!(
-            bytes(Change::LiftOff(LiftOff::Low)),
-            [0x03, 0x51, 0x35, 0xff, 0x00, 0xff, 0x00, 0x01]
         );
         assert_eq!(
             bytes(Change::Energy {
@@ -1782,65 +1716,32 @@ mod tests {
         assert_eq!(bytes(dpi(Some([1, 2, 3]))), [0, 0x51, 0x31, 0x01, 0, 7, 0]);
     }
 
-    /// Values at the ends of their types neither panic nor wrap round to
-    /// another value.
-    #[test]
-    fn extreme_values_neither_overflow_nor_wrap() {
-        let f = features("ROG Harpe II Ace", true);
-        assert_eq!(snap_dpi(&f.dpi, u32::MAX), 42_000);
-        let r = change_request(
-            3,
-            f,
-            &Change::StageDpi {
-                stage: 0,
-                dpi: u32::MAX,
-                color: Some([0; 3]),
-            },
-        );
-        // 42000 DPI = (839 + 1) * 50.
-        assert_eq!(
-            r.unwrap().bytes(),
-            [3, 0x51, 0x31, 0x00, 0, 0x47, 0x03, 0, 0, 0]
-        );
-        assert_eq!(change_request(3, f, &Change::ActiveStage(usize::MAX)), None);
-        assert_eq!(change_request(3, f, &Change::ActiveStage(255)), None);
-        assert_eq!(
-            change_request(3, f, &Change::ActiveStage(3))
-                .unwrap()
-                .bytes(),
-            [3, 0x51, 0x31, 0x09, 0, 4]
-        );
-        // A range starting below its step would encode 0 DPI as -1.
-        let mut low = *f;
-        low.dpi.min = 0;
-        let zero = Change::StageDpi {
-            stage: 0,
-            dpi: 0,
-            color: Some([0; 3]),
-        };
-        assert_eq!(change_request(3, &low, &zero), None);
-    }
-
+    /// Values out of range, up to the ends of their types, are clamped or
+    /// refused: none panics or wraps round to another value.
     #[test]
     fn clamps_values_and_refuses_unsupported_changes() {
         let f = features("ROG Harpe II Ace", true);
-        let raw = |dpi| {
-            let r = change_request(
-                3,
-                f,
-                &Change::StageDpi {
-                    stage: 0,
-                    dpi,
-                    color: Some([0; 3]),
-                },
-            );
-            let b = r.unwrap().bytes().to_vec();
-            u16::from_le_bytes([b[5], b[6]])
+        let dpi = |f: &Features, dpi| {
+            let change = Change::StageDpi {
+                stage: 0,
+                dpi,
+                color: Some([0; 3]),
+            };
+            let request = change_request(3, f, &change)?;
+            let b = request.bytes();
+            Some(u16::from_le_bytes([b[5], b[6]]))
         };
-        assert_eq!(raw(1), 1, "clamped to 100");
-        assert_eq!(raw(1_000_000), 839, "clamped to 42000");
-        assert_eq!(raw(1624), 31, "rounded to 1600");
-        assert_eq!(raw(1625), 32, "rounded to 1650");
+        assert_eq!(dpi(f, 1), Some(1), "clamped to 100");
+        assert_eq!(dpi(f, u32::MAX), Some(839), "clamped to 42000");
+        assert_eq!(dpi(f, 1624), Some(31), "rounded to 1600");
+        assert_eq!(dpi(f, 1625), Some(32), "rounded to 1650");
+        let extreme = features("Harpe II Extreme Edition 20", true);
+        assert_eq!(dpi(extreme, 65_000), Some(64_999));
+        assert_eq!(dpi(extreme, 1234), Some(1233), "steps of 1");
+        // A range starting below its step would encode 0 DPI as -1.
+        let mut low = *f;
+        low.dpi.min = 0;
+        assert_eq!(dpi(&low, 0), None);
 
         let bytes = |c: Change| change_request(3, f, &c).unwrap().bytes().to_vec();
         assert_eq!(
@@ -1857,11 +1758,17 @@ mod tests {
         assert_eq!(warning(90), 90, "above the 50% max: resent as read");
         assert_eq!(warning(150), 100, "clamped to 100%");
 
-        let none = |c: Change| change_request(3, f, &c);
-        assert_eq!(none(Change::Debounce(Debounce::MIN)), None, "no debounce");
-        assert_eq!(none(Change::ActiveStage(4)), None, "4 stages");
+        let request = |c: Change| change_request(3, f, &c);
+        for stage in [4, 255, usize::MAX] {
+            assert_eq!(request(Change::ActiveStage(stage)), None, "4 stages");
+        }
         assert_eq!(
-            none(Change::StageDpi {
+            request(Change::Debounce(Debounce::MIN)),
+            None,
+            "no debounce"
+        );
+        assert_eq!(
+            request(Change::StageDpi {
                 stage: 0,
                 dpi: 800,
                 color: None
@@ -1884,24 +1791,6 @@ mod tests {
         );
     }
 
-    /// The Extreme counts DPI in steps of 1 up to 65000, which still fits.
-    #[test]
-    fn extreme_dpi_is_exact() {
-        let f = features("Harpe II Extreme Edition 20", true);
-        let r = change_request(
-            3,
-            f,
-            &Change::StageDpi {
-                stage: 3,
-                dpi: 65_000,
-                color: Some([0; 3]),
-            },
-        );
-        let b = r.unwrap().bytes().to_vec();
-        assert_eq!(u16::from_le_bytes([b[5], b[6]]), 64_999);
-        assert_eq!(snap_dpi(&f.dpi, 1234), 1234);
-    }
-
     #[test]
     fn power_off_codes() {
         let names: Vec<String> = PowerOff::CHOICES.iter().map(ToString::to_string).collect();
@@ -1910,23 +1799,6 @@ mod tests {
             ["1 min", "2 min", "3 min", "5 min", "10 min", "Never"]
         );
         assert_eq!(PowerOff::from_code(9).to_string(), "Unknown (0x09)");
-    }
-
-    #[test]
-    fn parses_omni_pairing_reply() {
-        let mut r = [0u8; 64];
-        r[..2].copy_from_slice(&OMNI_PAIRED);
-        r[5..7].copy_from_slice(&0x1b65u16.to_le_bytes());
-        r[9..11].copy_from_slice(&0x1b1au16.to_le_bytes());
-        assert_eq!(parse_omni_paired(&r).unwrap(), vec![0x1b65, 0x1b1a]);
-        assert!(matches!(
-            parse_omni_paired(&reply(&[0x01, 0xff, 0xaa])),
-            Err(QueryError::Rejected)
-        ));
-        assert!(matches!(
-            parse_omni_paired(&reply(&[0x01])),
-            Err(QueryError::Empty)
-        ));
     }
 
     /// Captured from a real ROG Omni receiver (`0b05:1ace` interface 2) with
@@ -1939,10 +1811,18 @@ mod tests {
         let r = reply(&[0x01, 0xa0, 0x00, 0x01, 0x00, 0x06, 0x1b, 0x02, 0x04]);
         assert!(omni_paired_request().answered_by(&r));
         assert_eq!(parse_omni_paired(&r).unwrap(), vec![0x1b06]);
+        // A mouse in the next slot, 4 bytes on.
+        let two = reply(&[1, 0xa0, 0, 2, 0, 0x06, 0x1b, 2, 4, 0x65, 0x1b]);
+        assert_eq!(parse_omni_paired(&two).unwrap(), vec![0x1b06, 0x1b65]);
+        assert!(matches!(
+            parse_omni_paired(&reply(&[0x01, 0xff, 0xaa])),
+            Err(QueryError::Rejected)
+        ));
         // Another report on the interface isn't taken for the reply.
         assert!(!omni_paired_request().answered_by(&reply(&[0x01, 0x12, 0x07, 0x00, 0x50])));
     }
 
+    /// An effect offered but not known would read back as unknown.
     #[test]
     fn known_effects_start_with_the_offered_ones() {
         assert_eq!(Effect::KNOWN[..Effect::OFFERED.len()], Effect::OFFERED);

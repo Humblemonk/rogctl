@@ -6,6 +6,12 @@ have, run `rogctl --version`, or look at the end of the footer in `rogctl settin
 
 Releases that need you to do something after upgrading have an **Upgrading** note.
 
+## 2.12.1 — 2027-01-01
+
+### Changed
+
+- Updated the libraries rogctl is built with. rogctl and its widgets work as in 2.12.0.
+
 ## 2.12.0 — 2026-12-24
 
 ### Fixed

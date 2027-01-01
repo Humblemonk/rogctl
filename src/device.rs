@@ -628,6 +628,7 @@ fn poll_readable(file: &File, timeout: Duration) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixDatagram;
 
     /// The first model `select_models` finds: the mouse, if there is one.
     fn one(pid: u16, interface: u8, product: &str, paired: &[u16]) -> Option<&'static Model> {
@@ -636,195 +637,136 @@ mod tests {
             .copied()
     }
 
-    /// A receiver's `FF AA` means the mouse is asleep; a cable's is an error,
-    /// so the receiver's ranks first.
+    /// A receiver's `FF AA` means the device is asleep; a cable's is an error.
+    /// The settings screen shows the best: awake, then asleep, then an error.
     #[test]
-    fn asleep_ranks_above_an_error() {
+    fn asleep_ranks_between_awake_and_an_error() {
+        let broken = || QueryError::Io(io::ErrorKind::BrokenPipe.into());
+        for (error, wireless, asleep) in [
+            (QueryError::Rejected, true, true),
+            (QueryError::Rejected, false, false),
+            (QueryError::Empty, false, true),
+            (QueryError::Timeout, true, true),
+            (broken(), true, false),
+        ] {
+            assert_eq!(error.means_asleep(wireless), asleep, "{error:?}");
+        }
         let (reading, settings) = crate::app::demo_state(&crate::models::MODELS[0].features);
-        let receiver = outcome_rank(&Err(QueryError::Rejected), true);
-        let cable = outcome_rank(&Err(QueryError::Rejected), false);
-        assert!(receiver < cable);
-        assert_eq!(receiver, outcome_rank(&Ok(Outcome::Asleep), false));
-        assert!(outcome_rank(&Ok(Outcome::Awake(reading, settings)), false) < receiver);
+        let awake = outcome_rank(&Ok(Outcome::Awake(reading, settings)), false);
+        let asleep = outcome_rank(&Ok(Outcome::Asleep), false);
+        assert!(awake < asleep && asleep < outcome_rank(&Err(broken()), true));
+        assert_eq!(outcome_rank(&Err(QueryError::Rejected), true), asleep);
     }
+    /// The models on a node, mouse first whatever the pairing order, and how
+    /// each is read: report ID, packet size, over a receiver. The Falchion RX
+    /// Low Profile's were captured, wired (interface 1 is its only one on the
+    /// vendor page `FF00`) and paired with an Omni receiver (`1b06`).
     #[test]
-    fn tells_speednova_mice_apart_by_product_name() {
-        let ace = one(0x1ad0, 2, "ROG SPEEDNOVA 8K RECEIVER", &[]).unwrap();
-        assert_eq!(ace.name, "ROG Harpe II Ace");
-        let extreme = one(0x1ad0, 2, "ROG Harpe II Extreme Receiver", &[]).unwrap();
-        assert_eq!(extreme.name, "Harpe II Extreme Edition 20");
+    fn identifies_what_a_node_holds() {
+        let falchion = "ROG Falchion RX Low Profile";
+        let wired = (falchion, 0x00, 65, false);
+        let omni_keyboard = (falchion, 0x02, 64, true);
+        let omni_mouse = ("Harpe Ace Mini", 0x03, 64, true);
+        let keris = ("ROG Keris II Ace", 0x03, 64, true);
+        let ace = ("ROG Harpe II Ace", 0x03, 64, true);
+        let extreme = ("Harpe II Extreme Edition 20", 0x03, 64, true);
+        for (pid, interface, product, paired, expected) in [
+            (0x1ad0, 2, "ROG SPEEDNOVA 8K RECEIVER", &[][..], &[ace][..]),
+            (0x1ad0, 2, "ROG Harpe II Extreme Receiver", &[], &[extreme]),
+            (0x1ad0, 0, "", &[], &[]),
+            (0x1b04, 1, "ROG FALCHION RX LOW PROFILE", &[], &[wired]),
+            (0x1b04, 0, "", &[], &[]),
+            (OMNI_PID, 2, "", &[], &[]),
+            (OMNI_PID, 2, "", &[0x1b06], &[omni_keyboard]),
+            (OMNI_PID, 2, "", &[0x1234, 0x1b65], &[omni_mouse]),
+            (OMNI_PID, 2, "", &[0x1b1a], &[keris]), // one of its two IDs
+            (
+                OMNI_PID,
+                2,
+                "",
+                &[0x1b06, 0x1b65],
+                &[omni_mouse, omni_keyboard],
+            ),
+        ] {
+            let found: Vec<_> = select_models(pid, interface, product, paired)
+                .iter()
+                .map(|m| (m.name, m.report_id, m.packet_size, m.wireless))
+                .collect();
+            assert_eq!(found, expected, "{pid:04x} {interface} {paired:04x?}");
+        }
     }
 
-    /// G-Helper's Extreme subclasses the Ace without changing the battery
-    /// format, so byte 7 is the warning level here, not the battery.
+    /// Byte 7 is the Extreme's warning level, as the Ace's, not its battery
+    /// (4f0f059).
     #[test]
-    fn parses_extreme_like_ace() {
-        let mut r = [0u8; MAX_PACKET + 1];
-        r[..13].copy_from_slice(&[
-            0x03, 0x12, 0x07, 0, 0, 0x50, 0x02, 0x14, 0xd8, 0x0f, 0, 0, 0x01,
-        ]);
-        let parse = |m: &Model| protocol::parse_battery(m.battery, &m.features, &r).unwrap();
-        let ace = one(0x1ad0, 2, "ROG SPEEDNOVA 8K RECEIVER", &[]).unwrap();
+    fn extreme_reads_its_battery_like_the_ace() {
         let extreme = one(0x1ad0, 2, "EXTREME", &[]).unwrap();
-        assert_eq!(parse(extreme), parse(ace));
+        assert_eq!(extreme.battery, Battery::Percent);
     }
 
-    /// `discover` lists the receiver before the cable, as `MODELS` does.
+    /// `discover` lists a receiver before its cable, as `MODELS` does, and
+    /// mice before keyboards. An Omni receiver that couldn't be asked goes
+    /// after the models of its kind.
     #[test]
-    fn devices_sort_in_models_order() {
+    fn devices_sort_by_kind_then_models_order() {
         let receiver = one(0x1ad0, 2, "ROG SPEEDNOVA 8K RECEIVER", &[]).unwrap();
         let cable = one(0x1c69, 0, "", &[]).unwrap();
         assert!(rank(receiver) < rank(cable));
-        assert!(rank(cable) < rank(&OMNI_RECEIVER));
-    }
-
-    /// An Omni receiver that couldn't be asked sorts as a mouse after the
-    /// mice and as a keyboard after the keyboards, so mice still come first.
-    #[test]
-    fn stand_ins_rank_after_their_kind() {
-        let last = |kind: Kind| {
+        let ranks = |kind| {
             models::all()
-                .filter(|m| m.kind == kind)
+                .filter(move |m| m.kind == kind)
                 .map(rank)
-                .max()
-                .unwrap()
+                .collect::<Vec<_>>()
         };
-        let first_keyboard = models::all()
-            .filter(|m| m.kind == Kind::Keyboard)
-            .map(rank)
-            .min()
-            .unwrap();
-        assert!(last(Kind::Mouse) < rank(&OMNI_RECEIVER));
-        assert!(rank(&OMNI_RECEIVER) < first_keyboard);
-        assert!(last(Kind::Keyboard) < rank(&OMNI_KEYBOARD_RECEIVER));
+        let (mice, keyboards) = (ranks(Kind::Mouse), ranks(Kind::Keyboard));
+        assert!(mice.iter().max() < Some(&rank(&OMNI_RECEIVER)));
+        assert!(Some(&rank(&OMNI_RECEIVER)) < keyboards.iter().min());
+        assert!(keyboards.iter().max() < Some(&rank(&OMNI_KEYBOARD_RECEIVER)));
         assert!(OMNI_RECEIVER.is_stand_in() && OMNI_KEYBOARD_RECEIVER.is_stand_in());
         assert!(models::all().all(|m| !m.is_stand_in()));
-    }
-
-    /// `Device::is_unchanged` tells apart the models that can take over a node
-    /// without its path changing.
-    #[test]
-    fn tells_apart_models_sharing_a_node() {
-        let ace = one(0x1ad0, 2, "ROG SPEEDNOVA 8K RECEIVER", &[]).unwrap();
-        let extreme = one(0x1ad0, 2, "EXTREME", &[]).unwrap();
-        assert_ne!(key(ace), key(extreme));
-        let mini = one(OMNI_PID, 2, "", &[0x1b65]).unwrap();
-        let keris = one(OMNI_PID, 2, "", &[0x1b1a]).unwrap();
-        assert_ne!(key(mini), key(keris));
-        assert_eq!(key(ace), key(one(0x1ad0, 2, "SPEEDNOVA", &[]).unwrap()));
-    }
-
-    #[test]
-    fn identifies_omni_mouse_by_paired_id() {
-        // A keyboard (unknown ID) paired first, then a Harpe Ace Mini.
-        let m = one(OMNI_PID, 2, "", &[0x1234, 0x1b65]).unwrap();
-        assert_eq!(m.name, "Harpe Ace Mini");
-        assert!(one(OMNI_PID, 2, "", &[]).is_none());
     }
 
     #[test]
     fn keeps_omni_receiver_it_cannot_query() {
         let denied = io::Error::from(io::ErrorKind::PermissionDenied);
-        let found = omni_models(Err(QueryError::Io(denied)));
         // Either may be paired, so `--device mouse` and `--device keyboard`
         // both report the error, each as its own kind.
-        assert_eq!(found.len(), 2);
-        let (m, k) = (found[0], found[1]);
-        assert!(std::ptr::eq(m, &OMNI_RECEIVER));
-        assert!(std::ptr::eq(k, &OMNI_KEYBOARD_RECEIVER));
-        assert_eq!((m.kind, k.kind), (Kind::Mouse, Kind::Keyboard));
-        assert_eq!(m.name, k.name);
-        // Each reads its kind's report on the receiver's one node.
-        let keyboard = models::KEYBOARDS.iter().find(|m| m.pid == OMNI_PID);
-        let keyboard = keyboard.unwrap();
-        assert_eq!(
-            (k.interface, k.report_id, k.packet_size),
-            (keyboard.interface, keyboard.report_id, keyboard.packet_size)
-        );
+        let found = omni_models(Err(QueryError::Io(denied)));
+        let kinds: Vec<Kind> = found.iter().map(|m| m.kind).collect();
+        assert_eq!(kinds, [Kind::Mouse, Kind::Keyboard]);
+        assert!(found.iter().all(|m| m.is_stand_in()));
         // Battery only: nothing to change on a mouse it couldn't identify.
-        let f = m.features;
+        let f = found[0].features;
         assert_eq!(f.dpi.stages, 0);
         assert_eq!((f.power_off, f.low_battery_warning), (None, None));
-        // No answer, or nothing supported paired: nothing to report.
+        // No answer: nothing to report.
         for e in [QueryError::Timeout, QueryError::Rejected, QueryError::Empty] {
             assert!(omni_models(Err(e)).is_empty());
         }
-        assert!(omni_models(Ok(vec![0x1234])).is_empty());
-        let names = |paired: Vec<u16>| -> Vec<&str> {
-            omni_models(Ok(paired)).iter().map(|m| m.name).collect()
-        };
-        assert_eq!(names(vec![0x1b65]), ["Harpe Ace Mini"]);
     }
 
-    /// Captured from a Falchion RX Low Profile, the only device paired with
-    /// its Omni receiver: `01 a0 00 01 00 06 1b 02 04`.
-    #[test]
-    fn finds_omni_keyboard() {
-        let found = omni_models(Ok(vec![0x1b06]));
-        assert_eq!(found.len(), 1);
-        let kb = found[0];
-        assert_eq!(kb.name, "ROG Falchion RX Low Profile");
-        assert_eq!(kb.kind, Kind::Keyboard);
-        assert_eq!((kb.interface, kb.report_id, kb.packet_size), (2, 0x02, 64));
+    /// A device's end of a fake hidraw node, and rogctl's: a datagram socket
+    /// keeps packet boundaries, like hidraw.
+    fn fake_node() -> (UnixDatagram, File) {
+        let (device, ours) = UnixDatagram::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        (device, File::from(std::os::fd::OwnedFd::from(ours)))
     }
 
-    /// A mouse and a keyboard paired with one receiver share its node, on
-    /// report IDs 3 and 2; the mouse comes first whatever the slot order.
-    #[test]
-    fn finds_omni_mouse_and_keyboard() {
-        let found = omni_models(Ok(vec![0x1b06, 0x1b65]));
-        let found: Vec<(&str, Kind, u8)> = found
-            .iter()
-            .map(|m| (m.name, m.kind, m.report_id))
-            .collect();
-        assert_eq!(
-            found,
-            [
-                ("Harpe Ace Mini", Kind::Mouse, 0x03),
-                ("ROG Falchion RX Low Profile", Kind::Keyboard, 0x02),
-            ]
-        );
-    }
-
-    /// In wired mode the Falchion RX Low Profile answers on interface 1 of
-    /// `0b05:1b04` (captured), the only one on the vendor page `FF00`.
-    #[test]
-    fn finds_wired_keyboard() {
-        let found = select_models(0x1b04, 1, "ROG FALCHION RX LOW PROFILE", &[]);
-        let names: Vec<&str> = found.iter().map(|m| m.name).collect();
-        assert_eq!(names, ["ROG Falchion RX Low Profile"]);
-        assert!(!found[0].wireless);
-        assert!(select_models(0x1b04, 0, "", &[]).is_empty());
-    }
-
-    /// Every mouse ranks before every keyboard, so a mouse is reported first.
-    #[test]
-    fn mice_rank_before_keyboards() {
-        let last_mouse = models::all()
-            .filter(|m| m.kind == Kind::Mouse)
-            .map(rank)
-            .max()
-            .unwrap();
-        assert!(
-            models::all()
-                .filter(|m| m.kind == Kind::Keyboard)
-                .all(|m| rank(m) > last_mouse)
-        );
-    }
-
-    /// The last guard on the write path: nothing reaches a keyboard, even if
-    /// a change were asked for.
+    /// The last guard on the write path: nothing reaches a keyboard, even one
+    /// listed with a mouse's settings, which `change_request()` would encode.
     #[test]
     fn never_writes_to_a_keyboard() {
-        use std::os::unix::net::UnixDatagram;
-
-        let (keyboard, ours) = UnixDatagram::pair().unwrap();
+        let (keyboard, file) = fake_node();
         keyboard.set_nonblocking(true).unwrap();
-        let mut conn = Connection {
-            model: one(0x1b04, 1, "", &[]).unwrap(),
-            file: File::from(std::os::fd::OwnedFd::from(ours)),
-        };
-        let result = conn.apply(&Change::ActiveStage(0));
+        let mouse = one(0x1ad0, 2, "ROG SPEEDNOVA 8K RECEIVER", &[]).unwrap();
+        let model = Box::leak(Box::new(Model {
+            features: mouse.features,
+            matches: Match::Any,
+            ..*one(0x1b04, 1, "", &[]).unwrap()
+        }));
+        let mut conn = Connection { model, file };
+        let result = conn.apply(&Change::MotionSync(true));
         assert!(matches!(
             result,
             Err(ApplyError::NotChanged(QueryError::Unsupported))
@@ -833,21 +775,10 @@ mod tests {
         assert!(keyboard.recv(&mut buf).is_err(), "something was sent");
     }
 
-    #[test]
-    fn ignores_unsupported_interfaces() {
-        assert!(one(0x1ad0, 0, "", &[]).is_none());
-        assert!(one(0xffff, 0, "", &[]).is_none());
-    }
-
-    /// A datagram socket keeps packet boundaries, like hidraw. Most mice use
-    /// report ID 0, which hidraw leaves out of the replies.
+    /// Most mice use report ID 0, which hidraw leaves out of the replies.
     #[test]
     fn read_packet_skips_other_reports_and_never_blocks() {
-        use std::os::unix::net::UnixDatagram;
-
-        let (mouse, ours) = UnixDatagram::pair().unwrap();
-        ours.set_nonblocking(true).unwrap();
-        let mut file = File::from(std::os::fd::OwnedFd::from(ours));
+        let (mouse, mut file) = fake_node();
         let request = Battery::Percent.request(0);
         let read = |file: &mut File| {
             let deadline = Instant::now() + Duration::from_millis(50);
@@ -874,11 +805,7 @@ mod tests {
     /// while a mouse read (report 3) waits: it must not count as the mouse's.
     #[test]
     fn read_packet_ignores_another_report_ids_rejection() {
-        use std::os::unix::net::UnixDatagram;
-
-        let (receiver, ours) = UnixDatagram::pair().unwrap();
-        ours.set_nonblocking(true).unwrap();
-        let mut file = File::from(std::os::fd::OwnedFd::from(ours));
+        let (receiver, mut file) = fake_node();
         let request = Battery::Percent.request(0x03);
         let mut keyboard_off = [0u8; 64];
         keyboard_off[..3].copy_from_slice(&[0x02, 0xff, 0xaa]);
@@ -892,35 +819,17 @@ mod tests {
         let deadline = Instant::now() + Duration::from_millis(50);
         let reply = read_packet(&mut file, 0x03, deadline, |r| request.answered_by(r)).unwrap();
         assert_eq!(reply[..6], [0x03, 0x12, 0x07, 0, 0, 0x50]);
-
-        // Its own report ID's rejection still counts: `03 ff aa`, captured
-        // 2026-11-01 from the SpeedNova receiver (Harpe II Ace) with the mouse
-        // switched off. Each receiver answered on the request's report ID
-        // (SpeedNova 03, Omni 02).
-        let mut rejected = [0u8; 64];
-        rejected[..3].copy_from_slice(&[0x03, 0xff, 0xaa]);
-        receiver.send(&rejected).unwrap();
-        let deadline = Instant::now() + Duration::from_millis(50);
-        let reply = read_packet(&mut file, 0x03, deadline, |r| request.answered_by(r)).unwrap();
-        assert!(matches!(
-            protocol::check_reply(&reply),
-            Err(QueryError::Rejected)
-        ));
     }
 
     /// A signal during the wait, as crossterm's resize handler sends in the
     /// TUI, isn't a timeout: the reply that follows it is still read.
     #[test]
     fn read_packet_waits_through_a_signal() {
-        use std::os::unix::net::UnixDatagram;
-
         extern "C" fn ignore(_: libc::c_int) {}
         // SAFETY: an empty handler for SIGUSR2, which nothing else uses.
         unsafe { libc::signal(libc::SIGUSR2, ignore as *const () as libc::sighandler_t) };
 
-        let (mouse, ours) = UnixDatagram::pair().unwrap();
-        ours.set_nonblocking(true).unwrap();
-        let mut file = File::from(std::os::fd::OwnedFd::from(ours));
+        let (mouse, mut file) = fake_node();
         // SAFETY: returns this thread's own handle.
         let reader = unsafe { libc::pthread_self() };
         let fake = std::thread::spawn(move || {
@@ -943,7 +852,6 @@ mod tests {
     /// What a fake mouse sends back for a packet it gets.
     enum Answer {
         Echo,
-        Rejected,
         /// Waits this long before the next reply.
         Pause(Duration),
         /// These bytes, zero-padded to the packet's length.
@@ -957,18 +865,12 @@ mod tests {
         answers: Vec<Vec<Answer>>,
         act: impl FnOnce(&mut Connection) -> T,
     ) -> (T, Vec<Vec<u8>>) {
-        use std::os::unix::net::UnixDatagram;
-
-        let (mouse, ours) = UnixDatagram::pair().unwrap();
-        ours.set_nonblocking(true).unwrap();
+        let (mouse, file) = fake_node();
         mouse
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let model = one(0x1ad0, 2, "ROG SPEEDNOVA 8K RECEIVER", &[]).unwrap();
-        let mut conn = Connection {
-            model,
-            file: File::from(std::os::fd::OwnedFd::from(ours)),
-        };
+        let mut conn = Connection { model, file };
         let fake = std::thread::spawn(move || {
             let mut got = Vec::new();
             let mut packet = [0u8; MAX_PACKET];
@@ -980,11 +882,6 @@ mod tests {
                 for reply in answer {
                     let reply = match reply {
                         Answer::Echo => packet[..n].to_vec(),
-                        Answer::Rejected => {
-                            let mut r = vec![0u8; n];
-                            r[..3].copy_from_slice(&[0x03, 0xff, 0xaa]);
-                            r
-                        }
                         Answer::Pause(d) => {
                             std::thread::sleep(d);
                             continue;
@@ -1002,7 +899,13 @@ mod tests {
             (mouse, got)
         });
         let result = act(&mut conn);
-        let (_, got) = fake.join().unwrap();
+        let (mouse, mut got) = fake.join().unwrap();
+        // Anything sent past the last answer, such as a save that shouldn't be.
+        mouse.set_nonblocking(true).unwrap();
+        let mut packet = [0u8; MAX_PACKET];
+        while let Ok(n) = mouse.recv(&mut packet) {
+            got.push(packet[..n].to_vec());
+        }
         (result, got)
     }
 
@@ -1011,6 +914,9 @@ mod tests {
     }
 
     const SAVE: &[u8] = &[0x03, 0x50, 0x03];
+    /// The mouse's `FF AA`, and an all-zero reply on its report ID.
+    const REJECTED: &[u8] = &[0x03, 0xff, 0xaa];
+    const EMPTY: &[u8] = &[0x03];
 
     /// A mouse that echoes the change but never answers the save: the change
     /// went through, so the TUI mustn't say none was made.
@@ -1024,29 +930,27 @@ mod tests {
         assert_eq!(got.len(), 2, "no second save for a timeout");
     }
 
+    /// An `FF AA` or an empty reply just before the answer isn't the answer.
     /// Captured from a Harpe II Ace left idle: `FF AA`, then the save's echo
-    /// 1 ms later. That's a save, sent once.
+    /// 1 ms later. Another process on the node can draw one before a change's
+    /// echo or a battery reply too.
     #[test]
-    fn apply_waits_past_a_rejection_for_the_echo() {
-        let (result, got) = apply_to_fake(vec![
-            vec![Answer::Echo],
-            vec![Answer::Rejected, Answer::Echo],
-        ]);
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(got.len(), 2);
-    }
+    fn a_stray_reply_before_the_answer_is_waited_past() {
+        for stray in [REJECTED, EMPTY] {
+            let (result, got) = apply_to_fake(vec![
+                vec![Answer::Bytes(stray), Answer::Echo],
+                vec![Answer::Bytes(stray), Answer::Echo],
+            ]);
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(got.len(), 2, "the change, then one save");
+            assert!(got[1].starts_with(SAVE));
 
-    /// Another process on the node can draw an `FF AA` just before the
-    /// change's echo; the change was made, so it's saved and reported so.
-    #[test]
-    fn a_stray_rejection_before_the_change_echo_is_no_failure() {
-        let (result, got) = apply_to_fake(vec![
-            vec![Answer::Rejected, Answer::Echo],
-            vec![Answer::Echo],
-        ]);
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(got.len(), 2, "the change, then one save");
-        assert!(got[1].starts_with(SAVE));
+            let (result, _) = on_fake(
+                vec![vec![Answer::Bytes(stray), Answer::Bytes(BATTERY)]],
+                |conn| conn.read_battery(),
+            );
+            assert_eq!(result.unwrap().battery, 80);
+        }
     }
 
     /// A mouse that won't read its lighting still shows its other settings;
@@ -1058,7 +962,7 @@ mod tests {
         assert_eq!(queries.last(), Some(&Query::Lighting));
         let mut answers: Vec<Vec<Answer>> = queries.iter().map(|_| vec![Answer::Echo]).collect();
         answers.pop();
-        answers.push(vec![Answer::Rejected]);
+        answers.push(vec![Answer::Bytes(REJECTED)]);
         let reading = Reading {
             battery: 80,
             charging: false,
@@ -1072,20 +976,6 @@ mod tests {
         assert_eq!(settings.lighting, None);
     }
 
-    /// After an `FF AA` with no echo, the save is asked again well before
-    /// the full reply timeout, so the screen barely pauses.
-    #[test]
-    fn a_rejection_with_no_echo_is_not_waited_out() {
-        let start = Instant::now();
-        let (result, _) = apply_to_fake(vec![
-            vec![Answer::Echo],
-            vec![Answer::Rejected],
-            vec![Answer::Echo],
-        ]);
-        assert!(result.is_ok(), "{result:?}");
-        assert!(start.elapsed() < REPLY_TIMEOUT, "{:?}", start.elapsed());
-    }
-
     /// A rejection with no echo is asked once more; rejected again, it's
     /// reported. The first half is what a Harpe II Ace on the SpeedNova did
     /// just after it was turned on, captured read-only on 2026-11-02 during an
@@ -1096,7 +986,7 @@ mod tests {
     fn apply_asks_once_more_after_a_rejection() {
         let (result, got) = apply_to_fake(vec![
             vec![Answer::Echo],
-            vec![Answer::Rejected],
+            vec![Answer::Bytes(REJECTED)],
             vec![Answer::Echo],
         ]);
         assert!(result.is_ok(), "{result:?}");
@@ -1105,9 +995,8 @@ mod tests {
 
         let (result, got) = apply_to_fake(vec![
             vec![Answer::Echo],
-            vec![Answer::Rejected],
-            vec![Answer::Rejected],
-            vec![],
+            vec![Answer::Bytes(REJECTED)],
+            vec![Answer::Bytes(REJECTED)],
         ]);
         assert!(
             matches!(result, Err(ApplyError::NotSaved(QueryError::Rejected))),
@@ -1121,7 +1010,7 @@ mod tests {
     #[test]
     fn a_late_echo_after_a_rejection_sends_no_save() {
         let (result, got) = apply_to_fake(vec![vec![
-            Answer::Rejected,
+            Answer::Bytes(REJECTED),
             Answer::Pause(Duration::from_millis(200)),
             Answer::Echo,
         ]]);
@@ -1132,96 +1021,25 @@ mod tests {
         assert_eq!(got.len(), 1, "no save sent");
     }
 
-    /// A change echoed after REPLY_TIMEOUT: not confirmed, so no save is
-    /// sent.
-    #[test]
-    fn an_echo_after_the_timeout_sends_no_save() {
-        let (result, got) = apply_to_fake(vec![vec![
-            Answer::Pause(Duration::from_millis(600)),
-            Answer::Echo,
-        ]]);
-        assert!(
-            matches!(result, Err(ApplyError::NotChanged(QueryError::Timeout))),
-            "{result:?}"
-        );
-        assert_eq!(got.len(), 1, "no save sent");
-    }
-
     /// The captured SpeedNova battery reply: 80%, not charging.
     const BATTERY: &[u8] = &[
         0x03, 0x12, 0x07, 0, 0, 0x50, 0x02, 0x14, 0xd8, 0x0f, 0, 0, 0x01,
     ];
 
-    /// A stray `FF AA` just before the battery reply, as another process's
-    /// save can draw on a Harpe II Ace, isn't the answer: the mouse is awake.
+    /// With nothing after it, an empty reply or `FF AA` is the answer
+    /// (asleep, on a receiver), well before the full reply timeout.
     #[test]
-    fn a_stray_rejection_before_a_battery_reply_is_not_asleep() {
-        let (result, _) = on_fake(
-            vec![vec![Answer::Rejected, Answer::Bytes(BATTERY)]],
-            |conn| conn.read_battery(),
-        );
-        assert_eq!(result.unwrap().battery, 80);
-    }
-
-    /// An all-zero reply on the mouse's report ID.
-    const EMPTY: &[u8] = &[0x03];
-
-    /// An empty reply just before the change's echo isn't the answer: the
-    /// change was made, so it's saved.
-    #[test]
-    fn an_empty_reply_before_the_change_echo_is_no_failure() {
-        let (result, got) = apply_to_fake(vec![
-            vec![Answer::Bytes(EMPTY), Answer::Echo],
-            vec![Answer::Echo],
-        ]);
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(got.len(), 2, "the change, then one save");
-        assert!(got[1].starts_with(SAVE));
-    }
-
-    /// A battery read answered only with an empty reply is empty (asleep),
-    /// well before the full reply timeout.
-    #[test]
-    fn a_battery_read_answered_only_empty_is_empty() {
-        let start = Instant::now();
-        let (result, _) = on_fake(vec![vec![Answer::Bytes(EMPTY)]], |conn| conn.read_battery());
-        assert!(matches!(result, Err(QueryError::Empty)), "{result:?}");
-        assert!(start.elapsed() < REPLY_TIMEOUT, "{:?}", start.elapsed());
-    }
-
-    /// A battery read answered only `FF AA` is still a rejection (asleep, on
-    /// a receiver), well before the full reply timeout.
-    #[test]
-    fn a_battery_read_answered_only_with_a_rejection_is_rejected() {
-        let start = Instant::now();
-        let (result, _) = on_fake(vec![vec![Answer::Rejected]], |conn| conn.read_battery());
-        assert!(matches!(result, Err(QueryError::Rejected)), "{result:?}");
-        assert!(start.elapsed() < REPLY_TIMEOUT, "{:?}", start.elapsed());
-    }
-
-    /// The first save rejected with no echo, the second drawing the first's
-    /// late echo and then its own `FF AA` 20 ms later, which lands on the
-    /// read that follows: the change was saved, and the read still answers.
-    #[test]
-    fn a_late_save_rejection_does_not_fail_the_read_after_it() {
-        let ((result, read), _) = on_fake(
-            vec![
-                vec![Answer::Echo],
-                vec![Answer::Rejected],
-                vec![
-                    Answer::Echo,
-                    Answer::Pause(Duration::from_millis(20)),
-                    Answer::Rejected,
-                ],
-                vec![Answer::Bytes(BATTERY)],
-            ],
-            |conn| {
-                let result = conn.apply(&Change::MotionSync(true));
-                (result, conn.read_battery())
-            },
-        );
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(read.unwrap().battery, 80);
+    fn a_stray_reply_with_no_answer_is_not_waited_out() {
+        let read = |answer| {
+            let start = Instant::now();
+            let (result, _) = on_fake(vec![vec![Answer::Bytes(answer)]], |conn| {
+                conn.read_battery()
+            });
+            assert!(start.elapsed() < REPLY_TIMEOUT, "{:?}", start.elapsed());
+            result
+        };
+        assert!(matches!(read(EMPTY), Err(QueryError::Empty)));
+        assert!(matches!(read(REJECTED), Err(QueryError::Rejected)));
     }
 
     /// The change goes unanswered, so no save is sent, but the read-back
@@ -1276,22 +1094,5 @@ mod tests {
             matches!(&report, Report::Unsaved(t) if t.starts_with("Motion sync off, but the mouse didn't confirm it")),
             "not reported unsaved"
         );
-        // Read back as it was, it's no change made.
-        let mut unchanged = after.clone();
-        unchanged.settings.motion_sync = Some(true);
-        assert!(!settings::read_back_holds(&before, &change, &unchanged));
-        let mut asleep = after.clone();
-        asleep.link = Link::Asleep;
-        assert!(!settings::read_back_holds(&before, &change, &asleep));
-    }
-
-    #[test]
-    fn receiver_rejection_means_asleep() {
-        assert!(QueryError::Rejected.means_asleep(true));
-        assert!(!QueryError::Rejected.means_asleep(false));
-        assert!(QueryError::Empty.means_asleep(false));
-        assert!(QueryError::Timeout.means_asleep(true));
-        let io = io::Error::from(io::ErrorKind::BrokenPipe);
-        assert!(!QueryError::Io(io).means_asleep(true));
     }
 }

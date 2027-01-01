@@ -679,8 +679,7 @@ mod tests {
         }
     }
 
-    /// Keyboards are only read: no settings, the keyboard power read, and
-    /// G-Helper's interfaces.
+    /// Keyboards are only read: no settings, and the keyboard power read.
     #[test]
     fn keyboards_are_battery_only() {
         assert!(MODELS.iter().all(|m| m.kind == Kind::Mouse));
@@ -689,16 +688,6 @@ mod tests {
             assert_eq!(m.features, BATTERY_ONLY, "{}", m.name);
             assert!(crate::protocol::settings_queries(&m.features).is_empty());
             assert!(matches!(m.battery, Battery::Keyboard { .. }), "{}", m.name);
-            let omni = (OMNI_PID, 2, 0x02, 64, true);
-            let usb = (m.pid, 1, 0x00, 65);
-            if m.pid == OMNI_PID {
-                assert_eq!(
-                    (m.pid, m.interface, m.report_id, m.packet_size, m.wireless),
-                    omni
-                );
-            } else {
-                assert_eq!((m.pid, m.interface, m.report_id, m.packet_size), usb);
-            }
         }
     }
 

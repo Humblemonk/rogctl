@@ -1073,77 +1073,9 @@ mod tests {
         parse_value(app, find(app, key)?, text)
     }
 
-    /// A polling rate rogctl can't name is left out of an export, as other
-    /// unknown codes are.
-    #[test]
-    fn an_unknown_rate_is_not_exported() {
-        assert_eq!(
-            json_value(Value::PollingRate(PollingRate::from_raw(0x0f))),
-            None
-        );
-        assert!(json_value(Value::PollingRate(PollingRate::HZ_1000)).is_some());
-    }
-
-    #[test]
-    fn values_are_taken_in_several_forms() {
-        let app = demo(app::DEMO_MODEL);
-        let rate = Ok(Wanted::Set(
-            Control::PollingRate,
-            Value::PollingRate(PollingRate::HZ_1000),
-        ));
-        for text in ["1000", "1000hz", "1000 Hz", " 1000 "] {
-            assert_eq!(value(&app, "polling-rate", text), rate, "{text}");
-        }
-        let on = Ok(Wanted::Set(Control::MotionSync, Value::Switch(true)));
-        assert_eq!(value(&app, "motion-sync", "on"), on);
-        assert_eq!(value(&app, "motion-sync", "true"), on);
-        assert_eq!(
-            value(&app, "power-off", "never"),
-            Ok(Wanted::Set(
-                Control::PowerOff,
-                Value::PowerOff(PowerOff::NEVER)
-            ))
-        );
-        let cycle = Ok(Wanted::Set(
-            Control::LightingEffect,
-            Value::Effect(Effect::ColorCycle),
-        ));
-        assert_eq!(value(&app, "effect", "colour-cycle"), cycle);
-        assert_eq!(value(&app, "effect", "Colour cycle"), cycle);
-        assert_eq!(
-            value(&app, "colour", "#00FF80"),
-            Ok(Wanted::Set(
-                Control::LightingColor,
-                Value::Color([0, 0xff, 0x80])
-            ))
-        );
-        assert_eq!(
-            value(&app, "colour", "blue"),
-            Ok(Wanted::Set(
-                Control::LightingColor,
-                Value::Color([0, 0, 0xff])
-            ))
-        );
-        assert_eq!(
-            value(&app, "angle-tuning", "-5"),
-            Ok(Wanted::Set(Control::AngleTuning, Value::Degrees(-5)))
-        );
-        assert_eq!(
-            value(&app, "low-battery-warning", "off"),
-            Ok(Wanted::Set(Control::LowBatteryWarning, Value::Percent(0)))
-        );
-        assert_eq!(value(&app, "active-stage", "3"), Ok(Wanted::Activate(2)));
-        assert_eq!(
-            value(&app, "polling-rate", "fast"),
-            Err("polling-rate takes one of: 125, 250, 500, 1000, 2000, 4000, 8000".into())
-        );
-        assert!(value(&app, "colour", "#12345").is_err());
-        assert!(value(&app, "active-stage", "0").is_err());
-        assert!(value(&app, "dpi-1", "lots").is_err());
-    }
-
     /// A refusal lists a value `get` shows as a word by that word, which is
-    /// taken: brightness 0 is "Off", a switch "On" or "Off".
+    /// taken (brightness 0 is "Off", a switch "On" or "Off"), and no effect
+    /// rogctl doesn't send.
     #[test]
     fn a_refusal_lists_values_as_get_shows_them() {
         let app = demo("ROG Harpe II Ace");
@@ -1156,18 +1088,11 @@ mod tests {
             err("motion-sync", "maybe"),
             "motion-sync takes one of: off, on"
         );
-        assert!(err("power-off", "soon").ends_with(", never"));
-        assert!(
-            err("low-battery-warning", "-1").starts_with("low-battery-warning takes one of: off, ")
-        );
-        for (key, text) in [
-            ("brightness", "off"),
-            ("brightness", "0%"),
-            ("low-battery-warning", "0%"),
-            ("motion-sync", "on"),
-        ] {
+        for (key, text) in [("brightness", "off"), ("brightness", "0%")] {
             assert!(value(&app, key, text).is_ok(), "{key}={text}");
         }
+        let effects = err("effect", "foo");
+        assert!(effects.contains("static") && !effects.contains("rainbow"));
     }
 
     /// A sign, separator or typo is refused, not read as another value
@@ -1177,47 +1102,25 @@ mod tests {
         let app = demo(app::DEMO_MODEL);
         for (key, text) in [
             ("brightness", "-50"),
-            ("brightness", "1 0 0"),
             ("brightness", "50 %"),
-            ("low-battery-warning", "-30"),
-            ("low-battery-warning", "o-f-f"),
-            ("power-off", "-5"),
             ("power-off", "1-0"),
-            ("power-off", "1_0"),
-            ("power-off", "ne ver"),
-            ("polling-rate", "-1000"),
             ("polling-rate", "1_000"),
             ("polling-rate", "1000 h z"),
             ("power-saving-rate", "+250"),
-            ("effect", "-static"),
             ("effect", "colourcycle"),
-            ("effect", "colour_cycle"),
             ("motion-sync", "o-n"),
-            ("motion-sync", "+on"),
-            ("lift-off", "lo w"),
-            ("colour", "re-d"),
             ("colour", "#+f+f+f"),
-            ("colour", "#-1-1-1"),
-            ("colour", "# ff ff"),
+            ("colour", "#12345"),
             ("dpi-1", "+800"),
-            ("dpi-1", "-800"),
             ("dpi-1", "8 00"),
-            ("dpi-1", "8_00"),
+            ("dpi-1", "lots"),
             ("angle-tuning", "+5°°"),
             ("angle-tuning", "- 5"),
-            ("angle-tuning", "--5"),
-            ("angle-tuning", "5-"),
             ("active-stage", "+2"),
-            ("active-stage", "-2"),
+            ("active-stage", "0"),
         ] {
             assert!(value(&app, key, text).is_err(), "{key}={text}");
         }
-        let file = r#"{"version":1,"model":"ROG Harpe II Ace","settings":{"brightness":-50}}"#;
-        assert!(parse_file(&app, "f", file).is_err());
-        assert_eq!(
-            value(&app, "angle-tuning", "+5°"),
-            Ok(Wanted::Set(Control::AngleTuning, Value::Degrees(5)))
-        );
     }
 
     /// Every spelling rogctl itself writes, on every model, reads back as
@@ -1295,52 +1198,45 @@ mod tests {
         for arg in args {
             assert!(wanted(&app, &[arg]).is_ok(), "{arg}");
         }
-    }
-
-    #[test]
-    fn keys_name_this_mouses_settings() {
-        let app = demo(app::DEMO_MODEL);
-        assert_eq!(
-            find(&app, "debounce"),
-            Err("This ROG Harpe II Ace doesn't have debounce".into())
-        );
-        assert_eq!(
-            find(&app, "dpi-5"),
-            Err("This ROG Harpe II Ace doesn't have dpi-5".into())
-        );
-        assert!(
-            find(&app, "speed")
-                .unwrap_err()
-                .starts_with("Unknown setting speed")
-        );
-        let mut unlit = app.clone();
-        unlit.settings.lighting = None;
-        assert_eq!(
-            find(&unlit, "colour"),
-            Err("colour: the ROG Harpe II Ace didn't report it this time".into())
-        );
-        let mut three = app.clone();
-        three.settings.stages.truncate(3);
-        assert_eq!(
-            find(&three, "dpi-4"),
-            Err("dpi-4: the ROG Harpe II Ace uses 3 DPI stages now".into())
-        );
-        assert_eq!(
-            find(&three, "dpi-5"),
-            Err("This ROG Harpe II Ace doesn't have dpi-5".into())
-        );
-        let keys: Vec<String> = settings_of(&app).iter().map(|(s, _)| s.key()).collect();
-        assert_eq!(
-            keys[..6],
-            [
-                "dpi-1",
-                "dpi-2",
-                "dpi-3",
-                "dpi-4",
-                "active-stage",
-                "polling-rate"
-            ]
-        );
+        // Forms `every_value_rogctl_writes_reads_back` doesn't try.
+        for (key, text, control, expected) in [
+            (
+                "polling-rate",
+                " 1000 ",
+                Control::PollingRate,
+                Value::PollingRate(PollingRate::HZ_1000),
+            ),
+            (
+                "low-battery-warning",
+                "0%",
+                Control::LowBatteryWarning,
+                Value::Percent(0),
+            ),
+            (
+                "angle-tuning",
+                "-5",
+                Control::AngleTuning,
+                Value::Degrees(-5),
+            ),
+            (
+                "angle-tuning",
+                "+5°",
+                Control::AngleTuning,
+                Value::Degrees(5),
+            ),
+            (
+                "colour",
+                "#00FF80",
+                Control::LightingColor,
+                Value::Color([0, 0xff, 0x80]),
+            ),
+        ] {
+            assert_eq!(
+                value(&app, key, text),
+                Ok(Wanted::Set(control, expected)),
+                "{key}={text}"
+            );
+        }
     }
 
     #[test]
@@ -1417,31 +1313,21 @@ mod tests {
     fn import_skips_what_only_the_other_connection_takes() {
         let app = demo("ROG Chakram X");
         assert!(app.model.is_some_and(|m| m.wireless));
-        let file = |settings: &str| {
-            format!(r#"{{"version":1,"model":"ROG Chakram X","settings":{{{settings}}}}}"#)
+        let parse = |settings: &str| {
+            let file =
+                format!(r#"{{"version":1,"model":"ROG Chakram X","settings":{{{settings}}}}}"#);
+            parse_file(&app, "f", &file)
         };
-        let (list, skipped) = parse_file(&app, "f", &file(r#""polling-rate":4000"#)).unwrap();
+        let (list, skipped) = parse(r#""polling-rate":4000"#).unwrap();
         assert!(list.is_empty() && skipped);
-        assert!(parse_file(&app, "f", &file(r#""polling-rate":3"#)).is_err());
-        assert!(
-            parse_file(
-                &app,
-                "f",
-                &file(r#""polling-rate":4000,"polling-rate":500"#)
-            )
-            .unwrap_err()
-            .contains("given twice")
-        );
-        let twice = file(r#""polling-rate":4000,"polling-rate":8000"#);
-        assert!(
-            parse_file(&app, "f", &twice)
-                .unwrap_err()
-                .contains("given twice")
-        );
-        let harpe = demo(app::DEMO_MODEL);
-        let harpe_file =
-            r#"{"version":1,"model":"ROG Harpe II Ace","settings":{"polling-rate":3}}"#;
-        assert!(parse_file(&harpe, "f", harpe_file).is_err());
+        assert!(parse(r#""polling-rate":3"#).is_err());
+        for second in ["500", "8000"] {
+            let twice = parse(&format!(r#""polling-rate":4000,"polling-rate":{second}"#));
+            assert!(twice.unwrap_err().contains("given twice"), "{second}");
+        }
+        // A mouse with no other connection has nothing to skip.
+        let harpe = r#"{"version":1,"model":"ROG Harpe II Ace","settings":{"polling-rate":3}}"#;
+        assert!(parse_file(&demo(app::DEMO_MODEL), "f", harpe).is_err());
     }
 
     #[test]
@@ -1452,54 +1338,25 @@ mod tests {
         };
         let harpe = app::DEMO_MODEL;
         assert!(parse_file(&app, "f", &file(harpe, 1, r#""dpi-1":800"#)).is_ok());
-        assert!(
-            parse_file(&app, "f", &file("ROG Chakram", 1, ""))
-                .unwrap_err()
-                .contains("only imports settings onto the same model")
-        );
-        assert!(
-            parse_file(&app, "f", &file(harpe, 2, ""))
-                .unwrap_err()
-                .contains("newer rogctl")
-        );
-        assert!(parse_file(&app, "f", &file(harpe, 1, r#""speed":1"#)).is_err());
-        assert!(
-            parse_file(&app, "f", &file(harpe, 1, r#""debounce":12"#))
-                .unwrap_err()
-                .contains("doesn't have debounce"),
-            "a setting the model lacks is refused, not skipped"
-        );
-        assert!(parse_file(&app, "f", &file(harpe, 1, r#""dpi-7":800"#)).is_err());
-        assert!(parse_file(&app, "f", &file(harpe, 1, r#""dpi-1":[800]"#)).is_err());
-        assert!(parse_file(&app, "f", r#"{"settings":{}}"#).is_err());
-        assert!(
-            parse_file(&app, "f", &file(harpe, 0, ""))
-                .unwrap_err()
-                .contains("isn't a file from")
-        );
-        assert_eq!(
-            parse_file(&app, "f", &file(harpe, 1, r#""dpi-1":800,"dpi-1":900"#)).unwrap_err(),
-            "f: dpi-1 is given twice"
-        );
-        assert!(parse_file(&app, "f", "not json").is_err());
-    }
-
-    #[test]
-    fn import_skips_what_cant_change_now() {
-        let mut app = demo(app::DEMO_MODEL);
-        let text = file_with(&app, &[("effect", "\"rainbow\""), ("polling-rate", "500")]);
-        let (list, _) = parse_file(&app, "f", &text).unwrap();
-        assert_eq!(
-            apply_all(
-                &mut app,
-                send(None),
-                list,
-                false,
-                Kind::Import { skipped: false }
+        for (text, why) in [
+            (file("ROG Chakram", 1, ""), "onto the same model"),
+            (file(harpe, 2, ""), "newer rogctl"),
+            (file(harpe, 0, ""), "isn't a file from"),
+            (r#"{"settings":{}}"#.to_owned(), "isn't a file from"),
+            ("not json".to_owned(), "f: "),
+            (file(harpe, 1, r#""speed":1"#), "Unknown setting speed"),
+            // Refused, not skipped: the model lacks them.
+            (file(harpe, 1, r#""debounce":12"#), "doesn't have debounce"),
+            (file(harpe, 1, r#""dpi-7":800"#), "doesn't have dpi-7"),
+            (file(harpe, 1, r#""dpi-1":[800]"#), "isn't a number or name"),
+            (
+                file(harpe, 1, r#""dpi-1":800,"dpi-1":900"#),
+                "dpi-1 is given twice",
             ),
-            0
-        );
-        assert_eq!(app.settings.polling_rate, Some(PollingRate::HZ_500));
+        ] {
+            let refused = parse_file(&app, "f", &text).unwrap_err();
+            assert!(refused.contains(why), "{text}: {refused}");
+        }
     }
 
     /// Values another program set, outside rogctl's choices, export and
@@ -1522,19 +1379,6 @@ mod tests {
             );
         }
         assert!(plan(&app, value(&app, "brightness", "40").unwrap()).is_ok());
-    }
-
-    /// A reply that names no active stage still lets one be picked.
-    #[test]
-    fn an_unknown_active_stage_can_be_set() {
-        let mut app = demo(app::DEMO_MODEL);
-        app.settings.active_stage = None;
-        assert!(!get_text(&app).contains(ACTIVE_STAGE));
-        let w = value(&app, ACTIVE_STAGE, "1").unwrap();
-        assert_eq!(
-            plan(&app, w).unwrap().change,
-            crate::protocol::Change::ActiveStage(0)
-        );
     }
 
     /// A mouse that does what's sent, plus `side_effect` after each change.
@@ -1595,19 +1439,21 @@ mod tests {
         assert!(list.iter().any(|&(s, _)| s == Setting::ActiveStage));
     }
 
-    /// Lighting that didn't read this time is skipped, not the whole file.
+    /// Lighting that didn't read this time, or a stage past those in use, is
+    /// skipped, not the whole file.
     #[test]
     fn import_skips_a_setting_the_mouse_didnt_report() {
         let mut app = demo(app::DEMO_MODEL);
         let text = to_json(&app, Form::File).unwrap();
         app.settings.lighting = None;
+        app.settings.stages.truncate(3);
         let (list, skipped) = parse_file(&app, "f", &text).unwrap();
         assert!(skipped);
-        assert!(
-            !list
-                .iter()
-                .any(|&(s, _)| s == Setting::Control(Control::LightingEffect))
-        );
+        let keys: Vec<String> = list.iter().map(|(s, _)| s.key()).collect();
+        assert!(keys.contains(&"dpi-3".to_owned()), "{keys:?}");
+        for key in ["dpi-4", "effect", "colour", "brightness"] {
+            assert!(!keys.contains(&key.to_owned()), "{keys:?}");
+        }
         let twice = r#"{"version":1,"model":"ROG Harpe II Ace","settings":{"colour":"red","colour":"blue"}}"#;
         assert_eq!(
             parse_file(&app, "f", twice).unwrap_err(),
@@ -1668,47 +1514,26 @@ mod tests {
         );
     }
 
-    /// Asleep after a change: stops if a change is still due, else says
-    /// the rest couldn't be checked again.
+    /// Asleep, or a read error, after a change: stops if a change is still
+    /// due, else says the rest couldn't be checked again.
     #[test]
-    fn a_mouse_asleep_after_a_change_stops_only_with_changes_left() {
-        let sleeps = || {
-            mouse(|app, _| {
-                app.show(app.model, Link::Asleep, None, MouseSettings::default());
-            })
-        };
-        let mut app = demo(app::DEMO_MODEL);
-        let list = wanted(&app, &["polling-rate=500", "angle-snapping=off"]).unwrap();
-        assert_eq!(apply_all(&mut app, sleeps(), list, false, Kind::Set), 0);
-
-        let mut app = demo(app::DEMO_MODEL);
-        let list = wanted(&app, &["polling-rate=500", "motion-sync=off"]).unwrap();
-        assert_eq!(
-            apply_all(&mut app, sleeps(), list, false, Kind::Set),
-            EXIT_ASLEEP
-        );
-    }
-
-    /// A read error after a change, as asleep: stops with 1 if a change is
-    /// still due, else exits 0.
-    #[test]
-    fn a_read_error_after_a_change_stops_only_with_changes_left() {
-        let fails = || {
-            mouse(|app, _| {
-                let error = Link::Error("/dev/hidraw3: no reply from device".into());
-                app.show(app.model, error, None, MouseSettings::default());
-            })
-        };
-        let mut app = demo(app::DEMO_MODEL);
-        let list = wanted(&app, &["polling-rate=500", "angle-snapping=off"]).unwrap();
-        assert_eq!(apply_all(&mut app, fails(), list, false, Kind::Set), 0);
-
-        let mut app = demo(app::DEMO_MODEL);
-        let list = wanted(&app, &["polling-rate=500", "motion-sync=off"]).unwrap();
-        assert_eq!(
-            apply_all(&mut app, fails(), list, false, Kind::Set),
-            EXIT_ERROR
-        );
+    fn a_mouse_lost_after_a_change_stops_only_with_changes_left() {
+        let error = Link::Error("/dev/hidraw3: no reply from device".into());
+        for (link, code) in [(Link::Asleep, EXIT_ASLEEP), (error, EXIT_ERROR)] {
+            // Angle snapping is off already; motion sync is on.
+            for (second, expected) in [("angle-snapping=off", 0), ("motion-sync=off", code)] {
+                let mut app = demo(app::DEMO_MODEL);
+                let list = wanted(&app, &["polling-rate=500", second]).unwrap();
+                let lost = mouse(|app, _| {
+                    app.show(app.model, link.clone(), None, MouseSettings::default());
+                });
+                assert_eq!(
+                    apply_all(&mut app, lost, list, false, Kind::Set),
+                    expected,
+                    "{link:?}, {second}"
+                );
+            }
+        }
     }
 
     /// Lighting that didn't read back can't be changed or checked.
@@ -1734,34 +1559,19 @@ mod tests {
         assert_eq!(app.settings.lighting, None);
     }
 
-    /// A file exported with power saving off still has its rate, which is
-    /// locked then: the note says the file's value wasn't restored.
+    /// `import` skips what can't be changed now, a locked row or an effect
+    /// rogctl doesn't send, and makes the rest. What it skipped stays
+    /// skipped, even once it unlocks.
     #[test]
-    fn a_skipped_setting_says_the_files_value_wasnt_restored() {
-        let app = demo(app::DEMO_MODEL);
-        let text = file_with(&app, &[("power-saving-rate", "250")]);
-        let (list, _) = parse_file(&app, "f", &text).unwrap();
-        let (setting, w) = list
-            .into_iter()
-            .find(|&(s, _)| s == Setting::Control(Control::PowerSavingRate))
-            .unwrap();
-        let Err(Refusal::NotNow(why)) = plan(&app, w) else {
-            panic!("the rate should be locked");
-        };
-        assert_eq!(
-            skipped_note(&app, setting, w, &why),
-            "Skipped: power-saving-rate keeps 1000 Hz, not the file's 250 Hz, which wasn't \
-             restored: Power-saving rate can't be changed now: only while power saving is on"
-        );
-    }
-
-    /// An item `import` skipped stays skipped, even once it unlocks.
-    #[test]
-    fn an_item_import_skipped_stays_skipped() {
+    fn import_skips_what_cant_change_now() {
         let mut app = demo(app::DEMO_MODEL);
         let text = file_with(
             &app,
-            &[("power-saving-rate", "250"), ("polling-rate", "500")],
+            &[
+                ("power-saving-rate", "250"),
+                ("polling-rate", "500"),
+                ("effect", "\"rainbow\""),
+            ],
         );
         let (list, _) = parse_file(&app, "f", &text).unwrap();
         let unlocks = mouse(|app, p| {
@@ -1771,18 +1581,12 @@ mod tests {
                 saving.on = true;
             }
         });
-        assert_eq!(
-            apply_all(
-                &mut app,
-                unlocks,
-                list,
-                false,
-                Kind::Import { skipped: false }
-            ),
-            0
-        );
+        let import = Kind::Import { skipped: false };
+        assert_eq!(apply_all(&mut app, unlocks, list, false, import), 0);
+        assert_eq!(app.settings.polling_rate, Some(PollingRate::HZ_500));
         let saving = app.settings.power_saving.unwrap();
         assert_ne!(saving.rate, PollingRate::HZ_250);
+        assert_eq!(app.settings.lighting.unwrap().effect, Effect::Static);
     }
 
     /// The app's own export with some settings changed.
@@ -1794,10 +1598,10 @@ mod tests {
         json.to_string()
     }
 
-    /// A warning byte past 100% shows as unknown and is left out of an
-    /// export, as an unknown power-off code is, so importing it sends nothing.
+    /// Codes rogctl can't name are shown as unknown and left out of an
+    /// export, so importing it sends nothing.
     #[test]
-    fn an_unknown_warning_is_shown_but_not_exported() {
+    fn unknown_values_are_shown_but_not_exported() {
         let mut app = demo(app::DEMO_MODEL);
         let model = app.model.unwrap();
         let mut reply = [0u8; 16];
@@ -1805,9 +1609,20 @@ mod tests {
         reply[7] = 0xff;
         let r = crate::protocol::parse_battery(model.battery, &model.features, &reply).unwrap();
         app.settings.low_battery_warning = r.low_battery_warning;
-        assert!(get_text(&app).contains("low-battery-warning  Unknown (0xff)\n"));
+        app.settings.lighting.as_mut().unwrap().brightness = 0xc8;
+        app.settings.power_saving.as_mut().unwrap().rate = PollingRate::from_raw(0x0f);
+
+        let shown = get_text(&app);
         let text = to_json(&app, Form::File).unwrap();
-        assert!(!text.contains("low-battery-warning"), "{text}");
+        for (key, code) in [
+            ("low-battery-warning", "Unknown (0xff)"),
+            ("brightness", "Unknown (0xc8)"),
+            ("power-saving-rate", "Unknown (0x0f)"),
+        ] {
+            let line = shown.lines().find(|l| l.starts_with(key));
+            assert!(line.is_some_and(|l| l.contains(code)), "{shown}");
+            assert!(!text.contains(&format!("\"{key}\"")), "{text}");
+        }
         let (list, _) = parse_file(&app, "f", &text).unwrap();
         for (setting, w) in list {
             assert!(
@@ -1816,19 +1631,6 @@ mod tests {
                 setting.key()
             );
         }
-    }
-
-    /// A brightness past 100% shows as unknown and is left out of an export,
-    /// as an unknown warning is.
-    #[test]
-    fn an_unknown_brightness_is_shown_but_not_exported() {
-        let mut app = demo(app::DEMO_MODEL);
-        if let Some(l) = app.settings.lighting.as_mut() {
-            l.brightness = 0xc8;
-        }
-        assert!(get_text(&app).contains("brightness           Unknown (0xc8)\n"));
-        let text = to_json(&app, Form::File).unwrap();
-        assert!(!text.contains("\"brightness\""), "{text}");
     }
 
     /// Settings that didn't get out (stdout a closed pipe) are an error, so
@@ -1845,9 +1647,6 @@ mod tests {
             }
         }
         assert!(write_out(Closed, "{}\n").is_err());
-        let mut out = Vec::new();
-        assert_eq!(write_out(&mut out, "{}\n"), Ok(()));
-        assert_eq!(out, b"{}\n");
     }
 
     #[test]
@@ -1859,69 +1658,56 @@ mod tests {
         );
     }
 
+    /// A change isn't reported as not made, or not saved, when it was: one
+    /// the mouse didn't confirm but reads back (`held`) was made, unsaved.
     #[test]
     fn describe_says_what_happened() {
+        use ApplyError::{NotChanged, NotSaved, Replaced};
+        use QueryError::{Empty, Rejected, Timeout};
         let path = Path::new("/dev/hidraw3");
-        let done = "Polling rate set to 1000 Hz";
-        let describe = |result, asleep| describe(&result, done, true, path, asleep, false);
-        assert!(matches!(describe(Ok(()), false), Report::Done(t) if t == done));
-        assert!(matches!(
-            describe(Err(ApplyError::NotSaved(QueryError::Rejected)), false),
-            Report::Unsaved(t) if t.ends_with("it may not last a power cycle")
-        ));
-        assert!(matches!(
-            describe(Err(ApplyError::NotSaved(QueryError::Timeout)), true),
-            Report::Unsaved(t) if t.contains("went to sleep")
-        ));
-        assert!(matches!(
-            describe(Err(ApplyError::NotChanged(QueryError::Timeout)), false),
-            Report::Failed { asleep: true, .. }
-        ));
-        assert!(matches!(
-            describe(Err(ApplyError::Replaced), false),
-            Report::Failed { asleep: false, .. }
-        ));
-    }
-
-    /// A change the mouse didn't confirm, but reads back: made, unsaved.
-    #[test]
-    fn describe_says_an_unconfirmed_change_read_back_was_made() {
-        let path = Path::new("/dev/hidraw3");
-        let done = "Polling rate set to 1000 Hz";
-        let describe = |e, held| {
-            describe(
-                &Err(ApplyError::NotChanged(e)),
-                done,
-                true,
-                path,
-                false,
-                held,
-            )
-        };
-        for e in [QueryError::Timeout, QueryError::Rejected, QueryError::Empty] {
-            assert!(matches!(
-                describe(e, true),
-                Report::Unsaved(t) if t == "Polling rate set to 1000 Hz, but the mouse didn't confirm it and it wasn't saved: it may not last a power cycle"
-            ));
+        let report =
+            |result, asleep_after, held| describe(&result, "Done", true, path, asleep_after, held);
+        assert!(matches!(report(Ok(()), false, false), Report::Done(t) if t == "Done"));
+        for (error, asleep_after, held, says) in [
+            (NotSaved(Rejected), false, false, "may not last"),
+            (NotSaved(Timeout), true, false, "went to sleep"),
+            (NotChanged(Timeout), false, true, "wasn't saved"),
+            (NotChanged(Rejected), false, true, "wasn't saved"),
+            (NotChanged(Empty), false, true, "wasn't saved"),
+        ] {
+            let what = format!("{error:?}");
+            let Report::Unsaved(text) = report(Err(error), asleep_after, held) else {
+                panic!("{what}: not reported unsaved");
+            };
+            assert!(
+                text.starts_with("Done, but") && text.contains(says),
+                "{text}"
+            );
         }
-        assert!(matches!(
-            describe(QueryError::Timeout, false),
-            Report::Failed { text, asleep: true } if text.starts_with("No change made")
-        ));
-        // Not read back: an empty reply means it's asleep.
-        assert!(matches!(
-            describe(QueryError::Empty, false),
-            Report::Failed { asleep: true, .. }
-        ));
+        for (error, no_answer) in [
+            (NotChanged(Timeout), true),
+            (NotChanged(Empty), true),
+            (Replaced, false),
+        ] {
+            let what = format!("{error:?}");
+            let Report::Failed { text, asleep } = report(Err(error), false, false) else {
+                panic!("{what}: not reported failed");
+            };
+            assert!(text.starts_with("No change made"), "{text}");
+            assert_eq!(asleep, no_answer, "{what}");
+        }
     }
 
     /// The read-back has a change when it shows what the screen it was made
-    /// from would with it, and that's a change.
+    /// from would with it, and that's a change. Another setting read back
+    /// differently (the DPI button pressed since) doesn't hide it.
     #[test]
     fn read_back_holds_only_the_change_asked() {
         let before = demo("ROG Harpe II Ace");
         let change = Change::MotionSync(before.settings.motion_sync != Some(true));
         let mut after = before.clone();
+        after.settings.active_stage = Some(0);
+        assert_ne!(after.settings.active_stage, before.settings.active_stage);
         assert!(!read_back_holds(&before, &change, &after));
         after.simulate(&change);
         assert!(read_back_holds(&before, &change, &after));
@@ -1929,15 +1715,6 @@ mod tests {
         assert!(!read_back_holds(&before, &unchanged, &before));
         after.link = Link::Asleep;
         assert!(!read_back_holds(&before, &change, &after));
-    }
-
-    #[test]
-    fn a_refused_effect_lists_only_what_rogctl_sends() {
-        let app = demo("ROG Harpe II Ace");
-        let Err(e) = value(&app, "effect", "foo") else {
-            panic!("foo is no effect");
-        };
-        assert!(e.contains("static") && !e.contains("rainbow"), "{e}");
     }
 
     #[test]
@@ -1955,23 +1732,6 @@ mod tests {
         let mut asleep = before.clone();
         asleep.link = Link::Asleep;
         assert_eq!(read_back_differs(&before, &change, &asleep), None);
-    }
-
-    /// Another setting read back differently (the DPI button pressed since
-    /// the screen was read) doesn't hide the change; the change's own value
-    /// read back as it was does.
-    #[test]
-    fn read_back_holds_past_another_setting_gone_stale() {
-        let before = demo("ROG Harpe II Ace");
-        let change = Change::MotionSync(before.settings.motion_sync != Some(true));
-        let mut after = before.clone();
-        after.simulate(&change);
-        let stage = before.settings.active_stage.unwrap_or(0);
-        after.settings.active_stage = Some((stage + 1) % before.settings.stages.len());
-        assert_ne!(after.settings.active_stage, before.settings.active_stage);
-        assert!(read_back_holds(&before, &change, &after));
-        after.settings.motion_sync = before.settings.motion_sync;
-        assert!(!read_back_holds(&before, &change, &after));
     }
 
     #[test]

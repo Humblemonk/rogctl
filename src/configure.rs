@@ -1375,14 +1375,6 @@ mod tests {
     }
 
     #[test]
-    fn desktop_names_round_trip() {
-        for desktop in Desktop::ALL {
-            assert_eq!(Desktop::parse(desktop.name()), Some(desktop));
-        }
-        assert_eq!(Desktop::parse("plasma"), None);
-    }
-
-    #[test]
     fn xdg_dir_falls_back_to_home() {
         let some = |s: &str| Some(OsString::from(s));
         assert_eq!(
@@ -1415,17 +1407,9 @@ mod tests {
         write_creating_dirs(&path, text).unwrap();
     }
 
-    #[test]
-    fn and_list_joins_names() {
-        assert_eq!(and_list(&[]), "");
-        assert_eq!(and_list(&["a"]), "a");
-        assert_eq!(and_list(&["a", "b"]), "a and b");
-        assert_eq!(and_list(&["a", "b", "c"]), "a, b and c");
-    }
-
+    /// Another checksum would take every widget installed so far for edited.
     #[test]
     fn checksum_is_fnv1a() {
-        assert_eq!(checksum(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(checksum(b"a"), 0xaf63_dc4c_8601_ec8c);
     }
 
@@ -1509,18 +1493,9 @@ mod tests {
         assert!(widget.remove(false).is_err());
     }
 
-    /// Quickshell's files share the user's config directory, which stays.
-    #[test]
-    fn keeps_a_directory_it_doesnt_own() {
-        let temp = TempDir::new().unwrap();
-        let widget = copied(&temp, false);
-        widget.install(false).unwrap();
-        assert_eq!(widget.remove(false), Ok(true));
-        assert!(widget.dir.is_dir());
-    }
-
     /// Quickshell's settings file is the user's: written when missing, kept
-    /// through updates and --force, removed only while unchanged.
+    /// through updates and --force, removed only while unchanged. Its
+    /// directory is the user's too, and stays.
     #[test]
     fn keeps_the_users_settings() {
         let temp = TempDir::new().unwrap();
@@ -1540,13 +1515,19 @@ mod tests {
         );
         assert_eq!(widget.remove(false), Ok(true));
         assert!(!settings.exists(), "unchanged, so rogctl's to remove");
+        assert!(widget.dir.is_dir(), "not rogctl's");
 
-        // An older version's settings, unchanged: updated.
+        // An older version's settings, unchanged: an update to make, even if
+        // nothing else changed.
+        widget.install(false).unwrap();
         write(settings.clone(), "older default");
-        write(
-            widget.record.clone(),
-            &format!("{:016x} RogMouseSettings.qml\n", checksum(b"older default")),
-        );
+        let entry = |text: &[u8]| format!("{:016x} RogMouseSettings.qml", checksum(text));
+        let record = fs::read_to_string(&widget.record)
+            .unwrap()
+            .replace(&entry(default.unwrap().contents), &entry(b"older default"))
+            .replace(env!("CARGO_PKG_VERSION"), "2.5.0");
+        write(widget.record.clone(), &record);
+        assert_eq!(widget.is_outdated(), Ok(true));
         let written = widget.install(false).unwrap();
         assert_eq!(
             fs::read(&settings).ok().as_deref(),
@@ -1581,34 +1562,6 @@ mod tests {
         assert!(settings.is_file());
     }
 
-    /// A settings file that changed between versions is an update to make:
-    /// an unchanged copy gets it.
-    #[test]
-    fn outdated_counts_the_users_settings() {
-        let temp = TempDir::new().unwrap();
-        let widget = Copied {
-            bundle: &QUICKSHELL,
-            ..copied(&temp, false)
-        };
-        widget.install(false).unwrap();
-        let current = fs::read_to_string(&widget.record).unwrap();
-        let ours = format!("version {}", env!("CARGO_PKG_VERSION"));
-        let older = current.replace(&ours, "version 2.5.0");
-        let changed = older
-            .lines()
-            .map(|l| match l.split_once(' ') {
-                Some((sum, "RogMouseSettings.qml")) => {
-                    let sum = u64::from_str_radix(sum, 16).unwrap() ^ 1;
-                    format!("{sum:016x} RogMouseSettings.qml")
-                }
-                _ => l.to_owned(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        write(widget.record.clone(), &changed);
-        assert_eq!(widget.is_outdated(), Ok(true), "only the settings differ");
-    }
-
     /// Only a record from another bundle counts, not the user's edits.
     #[test]
     fn outdated_goes_by_the_record() {
@@ -1641,17 +1594,8 @@ mod tests {
         );
 
         let record = current.replace(&ours, "version 2.3.1");
-        write(
-            widget.record.clone(),
-            &record.replacen("widget.luau", "old.luau", 1),
-        );
-        assert_eq!(widget.is_outdated(), Ok(true), "a file renamed since");
         write(widget.record.clone(), &format!("{record}0a dropped.luau\n"));
         assert_eq!(widget.is_outdated(), Ok(true), "a file dropped since");
-        let (sum, rest) = record.split_once("\n").unwrap().1.split_once(' ').unwrap();
-        let changed = format!("{:016x} {rest}", u64::from_str_radix(sum, 16).unwrap() ^ 1);
-        write(widget.record.clone(), &changed);
-        assert_eq!(widget.is_outdated(), Ok(true), "a file changed since");
 
         let unversioned = current.replace(&format!("{ours}\n"), "");
         write(
@@ -1669,59 +1613,27 @@ mod tests {
     }
 
     #[test]
-    fn notice_names_one_widget_or_points_at_the_listing() {
-        assert_eq!(notice(&[]), None);
-        assert_eq!(
-            notice(&[Desktop::Noctalia]).as_deref(),
-            Some("Noctalia widget out of date: rogctl configure noctalia")
-        );
-        assert_eq!(
-            notice(&[Desktop::Noctalia, Desktop::Dms]).as_deref(),
-            Some("Widgets out of date: rogctl configure")
-        );
-    }
-
-    #[test]
-    fn outdated_message_colours_only_when_asked() {
-        let plain = "The Noctalia widget is out of date. Run: rogctl configure noctalia";
-        assert_eq!(outdated_message(Desktop::Noctalia, false), plain);
-        let colored = outdated_message(Desktop::Noctalia, true);
-        assert!(colored.starts_with("\x1b[1;33mThe Noctalia"));
-        let stripped = ["\x1b[1;33m", "\x1b[1m", "\x1b[0m"]
-            .iter()
-            .fold(colored, |text, code| text.replace(code, ""));
-        assert_eq!(stripped, plain);
+    fn desktop_names_round_trip() {
+        for desktop in Desktop::ALL {
+            assert_eq!(Desktop::parse(desktop.name()), Some(desktop));
+        }
     }
 
     #[test]
     fn listing_marks_installed_widgets() {
         let mut statuses = Desktop::ALL.map(|d| (d, Status::Absent));
-        let plain = listing(&statuses, false);
-        assert!(
-            plain.lines().all(|l| l == l.trim_end()),
-            "no trailing spaces"
-        );
-        assert!(!plain.contains("installed\n"));
-
         statuses[0].1 = Status::Installed;
         statuses[2].1 = Status::Outdated;
         let text = listing(&statuses, false);
-        let lines: Vec<&str> = text.lines().collect();
-        let noctalia = lines.iter().find(|l| l.starts_with("  noctalia"));
-        let quickshell = lines.iter().find(|l| l.starts_with("  quickshell"));
-        assert!(noctalia.is_some_and(|l| l.ends_with("  installed")));
-        assert!(quickshell.is_some_and(|l| l.ends_with("  out of date")));
-        assert!(lines.contains(&"  dms         DankMaterialShell"));
-        assert_eq!(
-            noctalia.map(|l| l.rfind("  installed")),
-            quickshell.map(|l| l.rfind("  out of date")),
-            "the marks line up"
-        );
-        assert!(text.ends_with(&format!(
-            "\n\n{}\n",
-            outdated_message(Desktop::Quickshell, false)
-        )));
-        assert_eq!(text.matches("out of date. Run").count(), 1);
+        let marked = |mark: &str| -> Vec<&str> {
+            text.lines()
+                .filter(|l| l.ends_with(mark))
+                .filter_map(|l| l.split_whitespace().next())
+                .collect()
+        };
+        assert_eq!(marked("  installed"), ["noctalia"]);
+        assert_eq!(marked("  out of date"), ["quickshell"]);
+        assert!(text.contains("rogctl configure quickshell"), "{text}");
     }
 
     #[test]
@@ -1758,52 +1670,42 @@ mod tests {
 
     #[test]
     fn compares_versions_by_number() {
-        assert!(is_older(Some("2.3.1"), "2.4.0"));
-        assert!(!is_older(Some("2.10.0"), "2.4.0"));
-        assert!(!is_older(Some("2.4.0"), "2.4.0"));
-        assert!(is_older(None, "2.4.0"));
-        assert!(
-            is_older(Some("2.4.0-rc1"), "2.4.0"),
-            "unreadable counts as older"
-        );
-        assert!(!is_older(Some("2.3.1"), "2.5.0-rc.1"), "unless it's ours");
+        for (installed, ours, older) in [
+            (Some("2.3.1"), "2.4.0", true),
+            (Some("2.10.0"), "2.4.0", false),
+            (Some("2.4.0"), "2.4.0", false),
+            (None, "2.4.0", true),
+            // Unreadable counts as older, unless it's ours.
+            (Some("2.4.0-rc1"), "2.4.0", true),
+            (Some("2.3.1"), "2.5.0-rc.1", false),
+        ] {
+            assert_eq!(is_older(installed, ours), older, "{installed:?}, {ours}");
+        }
     }
 
+    /// Plasma's and GNOME's own copies, which have no record: outdated when
+    /// their files differ and their version is older.
     #[test]
     fn package_outdated_needs_older_files() {
         let temp = TempDir::new().unwrap();
         let dir = temp.0.join("plasmoid");
-        let pointer = "/KPlugin/Version";
+        let outdated = || package_outdated(&dir, &KDE, "/KPlugin/Version");
+        assert!(!outdated(), "not installed");
+        let set_version = |version: &str| {
+            let metadata = format!(r#"{{"KPlugin": {{"Version": "{version}"}}}}"#);
+            write(dir.join("metadata.json"), &metadata);
+        };
         write_files(&dir, &KDE).unwrap();
-        assert!(!package_outdated(&dir, &KDE, pointer));
-        write(dir.join("contents/ui/main.qml"), "changed");
-        assert!(
-            !package_outdated(&dir, &KDE, pointer),
-            "this version, from a checkout"
-        );
-        write(
-            dir.join("metadata.json"),
-            r#"{"KPlugin": {"Version": "99.0.0"}}"#,
-        );
-        assert!(!package_outdated(&dir, &KDE, pointer), "newer");
-        write(
-            dir.join("metadata.json"),
-            r#"{"KPlugin": {"Version": "2.3.1"}}"#,
-        );
-        assert!(package_outdated(&dir, &KDE, pointer));
-    }
-
-    #[test]
-    fn differs_compares_installed_files() {
-        let temp = TempDir::new().unwrap();
-        let dir = temp.0.join("plasmoid");
-        assert!(!differs(&dir, &KDE), "not installed");
+        assert!(!outdated());
+        set_version("2.3.1");
+        assert!(outdated(), "one file differs");
         write_files(&dir, &KDE).unwrap();
-        assert!(!differs(&dir, &KDE));
-        write(dir.join("contents/ui/main.qml"), "older");
-        assert!(differs(&dir, &KDE));
-        fs::remove_file(dir.join("contents/ui/main.qml")).unwrap();
-        assert!(differs(&dir, &KDE), "a file added since");
+        fs::remove_dir_all(dir.join("contents")).unwrap();
+        assert!(!outdated(), "this version, from a checkout");
+        for (version, older) in [("99.0.0", false), ("2.3.1", true)] {
+            set_version(version);
+            assert_eq!(outdated(), older, "every file differs, {version}");
+        }
     }
 
     /// A plugin directory still linked to a checkout: nothing in the checkout

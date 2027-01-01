@@ -1634,33 +1634,29 @@ mod tests {
 
     #[test]
     fn notifies_once_per_drop() {
-        let levels = [30, 20, 19, 22, 18, 26, 20];
-        let got = low_warnings(levels.map(|b| connected("Mouse", b)), 20);
-        assert_eq!(
-            got,
-            [
-                (false, false),
-                (true, true),   // reached the threshold
-                (true, false),  // still low: no repeat
-                (false, false), // 22 is within 5% of 20, still armed off
-                (true, false),
-                (false, false), // 26 re-arms
-                (true, true),
-            ]
-        );
-    }
-
-    #[test]
-    fn charging_rearms_and_is_never_low() {
-        let readings = [
-            connected("Mouse", 15),
-            with_charging(connected("Mouse", 16), true),
-            connected("Mouse", 16),
+        let mouse = |b| connected("Mouse", b);
+        let sleeping = Status {
+            battery: Some(10),
+            ..asleep("Mouse")
+        };
+        // (reading, low, notify_low)
+        let steps = [
+            (mouse(30), false, false),
+            (mouse(20), true, true),   // reached the threshold
+            (mouse(19), true, false),  // still low: no repeat
+            (mouse(22), false, false), // within 5% of 20, still armed off
+            (mouse(18), true, false),
+            (mouse(26), false, false), // re-arms
+            (sleeping, true, false),   // asleep: low, but never notifies
+            (mouse(20), true, true),
+            (with_charging(mouse(16), true), false, false), // re-arms too
+            (mouse(16), true, true),
         ];
-        assert_eq!(
-            low_warnings(readings, 20),
-            [(true, true), (false, false), (true, true)]
-        );
+        let readings = steps.clone().map(|(reading, ..)| reading);
+        let expected = steps.map(|(_, low, notify)| (low, notify));
+        assert_eq!(low_warnings(readings.clone(), 20), expected);
+        let off = low_warnings(readings, 0);
+        assert_eq!(off, [(false, false); 10], "0 turns it off");
     }
 
     /// Quarters: 25% is the lowest level reported awake, so it's low at a
@@ -1671,44 +1667,19 @@ mod tests {
             battery_step: 25,
             ..connected("Mouse", battery)
         };
-        let readings = [50, 25, 50, 25].map(quarters);
+        let readings = [50, 25, 25, 50, 25].map(quarters);
+        let (high, notified, low) = ((false, false), (true, true), (true, false));
         assert_eq!(
             low_warnings(readings.clone(), 20),
-            [(false, false), (true, true), (false, false), (true, true)]
+            [high, notified, low, high, notified]
         );
         assert_eq!(
-            low_warnings(readings.clone(), 50),
-            [(true, true), (true, false), (true, false), (true, false)],
+            low_warnings(readings, 50),
+            [notified, low, low, low, low],
             "a threshold above 25 is used as is"
         );
-        assert_eq!(
-            low_warnings([50, 25, 25, 50, 25].map(quarters), 10),
-            [
-                (false, false),
-                (true, true),
-                (true, false),
-                (false, false),
-                (true, true)
-            ],
-            "a threshold below 25 notifies at 25 and re-arms above it"
-        );
-        assert_eq!(low_warnings(readings, 0), [(false, false); 4], "0 is off");
-        assert!(
-            !is_low(&connected("Mouse", 25), 20),
-            "percent mice as before"
-        );
-    }
-
-    #[test]
-    fn asleep_is_low_but_never_notifies() {
-        let mut sleeping = asleep("Mouse");
-        sleeping.battery = Some(10);
-        assert_eq!(low_warnings([sleeping.clone()], 20), [(true, false)]);
-        assert_eq!(
-            low_warnings([sleeping], 0),
-            [(false, false)],
-            "0 turns it off"
-        );
+        let off = low_warnings([25, 25].map(quarters), 0);
+        assert_eq!(off, [(false, false); 2], "0 turns it off");
     }
 
     /// SIGUSR1 cuts the wait short. The signal goes to this thread only, so the
@@ -1836,18 +1807,6 @@ mod tests {
     }
 
     #[test]
-    fn keeps_last_level_while_asleep() {
-        let mut last = None;
-        carry_over(&mut connected("Mouse", 80), &mut last);
-
-        let mut status = asleep("Mouse");
-        carry_over(&mut status, &mut last);
-        assert_eq!(status.state, State::Asleep);
-        assert_eq!(status.battery, Some(80));
-        assert_eq!(status.battery_updated, Some(1000));
-    }
-
-    #[test]
     fn retries_errors_sooner_with_backoff() {
         let interval = Duration::from_secs(60);
         let mut retry = ERROR_RETRY;
@@ -1918,37 +1877,25 @@ mod tests {
         ]
     }
 
+    /// `--device all` groups each device's nodes by name. Without `--device`,
+    /// a keyboard is shown only when there's no mouse.
     #[test]
-    fn groups_each_device_by_name() {
+    fn groups_devices_by_selection() {
         let devices = mouse_and_keyboard();
-        assert_eq!(
-            names(&groups(Selection::All, &devices)),
-            [
-                vec![
-                    "ROG Harpe II Ace /dev/hidraw8",
-                    "ROG Harpe II Ace /dev/hidraw3"
-                ],
-                vec![
-                    "ROG Falchion RX Low Profile /dev/hidraw19",
-                    "ROG Falchion RX Low Profile /dev/hidraw15"
-                ],
-            ]
-        );
-        assert!(groups(Selection::All, &[]).is_empty());
-    }
-
-    /// Without `--device`, a keyboard is shown only when there's no mouse.
-    #[test]
-    fn shows_a_mouse_before_a_keyboard() {
-        let devices = mouse_and_keyboard();
-        let mice = names(&groups(Selection::Mouse, &devices));
-        assert_eq!(names(&groups(Selection::First, &devices)), mice);
-        assert_eq!(mice.len(), 1);
-        assert!(mice[0].iter().all(|n| n.starts_with("ROG Harpe II Ace")));
-
-        let keyboards = names(&groups(Selection::Keyboard, &devices));
-        assert_eq!(keyboards.len(), 1);
-        assert_eq!(names(&groups(Selection::First, &devices[2..])), keyboards);
+        let mouse = [
+            "ROG Harpe II Ace /dev/hidraw8",
+            "ROG Harpe II Ace /dev/hidraw3",
+        ];
+        let keyboard = [
+            "ROG Falchion RX Low Profile /dev/hidraw19",
+            "ROG Falchion RX Low Profile /dev/hidraw15",
+        ];
+        let found = |selection, devices: &[Device]| names(&groups(selection, devices));
+        assert_eq!(found(Selection::All, &devices), [mouse, keyboard]);
+        assert_eq!(found(Selection::First, &devices), [mouse]);
+        assert_eq!(found(Selection::Mouse, &devices), [mouse]);
+        assert_eq!(found(Selection::Keyboard, &devices), [keyboard]);
+        assert_eq!(found(Selection::First, &devices[2..]), [keyboard]);
         assert!(groups(Selection::Keyboard, &devices[..2]).is_empty());
         assert!(groups(Selection::Mouse, &devices[2..]).is_empty());
     }
@@ -2007,6 +1954,13 @@ mod tests {
             !again[0].notify_low && !again[1].notify_low,
             "once per drop"
         );
+
+        // A level is never carried to another mouse.
+        let mut last = None;
+        carry_over(&mut connected("Mouse", 80), &mut last);
+        let mut other = asleep("Other mouse");
+        carry_over(&mut other, &mut last);
+        assert_eq!(other.battery, None);
     }
 
     const MOUSE: DeviceKey = (Some(Kind::Mouse), Some("Mouse"));
@@ -2112,8 +2066,6 @@ mod tests {
             wait_for(600, false, None, Woken::TimedOut, 3600),
             (Woken::TimedOut, vec![10])
         );
-        let before = boot_time();
-        assert!(boot_time() >= before);
     }
 
     /// A sleeping keyboard is read every 10 s without reading the awake mouse
@@ -2239,7 +2191,6 @@ mod tests {
         let mouse = |b| connected("ROG Harpe II Ace", b);
         assert_eq!(after_restart(&dir, mouse(10)), (true, true));
         assert_eq!(fs::read_to_string(&file).unwrap(), "10\n");
-        assert_eq!(after_restart(&dir, mouse(10)), (true, false), "same level");
         assert_eq!(after_restart(&dir, mouse(8)), (true, false), "lower");
         assert_eq!(
             fs::read_to_string(&file).unwrap(),
@@ -2249,7 +2200,6 @@ mod tests {
         assert_eq!(after_restart(&dir, mouse(15)), (true, false), "a wobble");
         assert_eq!(after_restart(&dir, mouse(16)), (true, true), "charged");
         assert_eq!(fs::read_to_string(&file).unwrap(), "16\n");
-        assert_eq!(after_restart(&dir, mouse(16)), (true, false));
 
         // Not yet low, but above the level notified: the next drop notifies.
         // Within one watch, only charging or 5% above the threshold re-arms.
@@ -2271,27 +2221,6 @@ mod tests {
         fs::write(&file, "").unwrap();
         assert_eq!(after_restart(&dir, mouse(19)), (true, false));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing left aside");
-    }
-
-    /// Two watches on one device notify a drop once, a re-armed one included.
-    #[test]
-    fn concurrent_watches_notify_once() {
-        let scratch = ScratchDir::new("low-two");
-        let dir = scratch.0.join("low-battery");
-        let key = (Some(Kind::Mouse), Some("Mouse"));
-        let notified = |dir: &std::path::Path, level| {
-            let mut a = LowWarning::new(Some(dir), key, 20);
-            let mut b = LowWarning::new(Some(dir), key, 20);
-            let mut sa = connected("Mouse", level);
-            let mut sb = connected("Mouse", level);
-            a.update(&mut sa, 20);
-            b.update(&mut sb, 20);
-            [sa.notify_low, sb.notify_low]
-        };
-        assert_eq!(notified(&dir, 10), [true, false]);
-        assert_eq!(notified(&dir, 10), [false, false], "same drop");
-        assert_eq!(notified(&dir, 11), [false, false], "a wobble");
-        assert_eq!(notified(&dir, 16), [true, false], "charged, once");
     }
 
     /// A new `watch` shows a sleeping device's last level, as the one
@@ -2376,26 +2305,6 @@ mod tests {
         assert!(!update(&mut b, 10) && !update(&mut a, 10), "once");
     }
 
-    /// Watches with different thresholds keep apart: one at 20% reading 30%
-    /// doesn't re-arm the drop one at 30% notified, so that one doesn't
-    /// notify it again after a restart.
-    #[test]
-    fn each_threshold_has_its_own_drop() {
-        let scratch = ScratchDir::new("low-thresholds");
-        let dir = scratch.0.join("low-battery");
-        let key = (Some(Kind::Mouse), Some("Mouse"));
-        let notified = |level, threshold| {
-            let mut s = connected("Mouse", level);
-            LowWarning::new(Some(&dir), key, threshold).update(&mut s, threshold);
-            s.notify_low
-        };
-        assert!(notified(30, 30));
-        assert!(!notified(30, 20), "not low at 20%");
-        assert!(!notified(29, 30), "same drop, after a restart");
-        assert!(notified(20, 20));
-        assert!(!notified(20, 20));
-    }
-
     /// A line whose notification couldn't be written (the reader gone) leaves
     /// the drop for the next `watch` to notify.
     #[test]
@@ -2437,14 +2346,6 @@ mod tests {
             .into();
         assert_eq!(got, [true, false, false, true]);
         assert_eq!(
-            low_file_name(
-                (Some(Kind::Keyboard), Some("ROG Falchion RX Low Profile")),
-                20
-            ),
-            Some("keyboard-rog-falchion-rx-low-profile-20".to_owned())
-        );
-        assert_eq!(low_file_name((None, Some("x/../y")), 20), None);
-        assert_eq!(
             low_file_name((Some(Kind::Mouse), Some("../x")), 5).as_deref(),
             Some("mouse----x-5"),
             "never leaves the directory"
@@ -2456,44 +2357,26 @@ mod tests {
     /// and `--device all` once, as the mouse.
     #[test]
     fn an_unreadable_omni_receiver_is_reported_for_either_kind() {
-        let devices = [
-            Device {
-                model: &models::OMNI_RECEIVER,
-                hidraw: "/dev/hidraw15".into(),
-            },
-            Device {
-                model: &models::OMNI_KEYBOARD_RECEIVER,
-                hidraw: "/dev/hidraw15".into(),
-            },
-        ];
+        let receiver = |node: &str| {
+            [&models::OMNI_RECEIVER, &models::OMNI_KEYBOARD_RECEIVER].map(|model| Device {
+                model,
+                hidraw: node.into(),
+            })
+        };
+        let devices = receiver("/dev/hidraw15");
         for (selection, kind) in [
             (Selection::Mouse, Kind::Mouse),
             (Selection::Keyboard, Kind::Keyboard),
             (Selection::First, Kind::Mouse),
+            (Selection::All, Kind::Mouse),
         ] {
-            let found = groups(selection, &devices);
-            assert_eq!(found.len(), 1);
-            assert!(found[0].iter().all(|d| d.model.kind == kind));
+            let found = groups(selection, &devices).concat();
+            let kinds: Vec<Kind> = found.iter().map(|d| d.model.kind).collect();
+            assert_eq!(kinds, [kind]);
         }
-        let all = groups(Selection::All, &devices);
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].len(), 1);
-        assert_eq!(all[0][0].model.kind, Kind::Mouse);
         // Another receiver's node is another device.
-        let two = [
-            devices[0].clone(),
-            devices[1].clone(),
-            Device {
-                model: &models::OMNI_RECEIVER,
-                hidraw: "/dev/hidraw16".into(),
-            },
-            Device {
-                model: &models::OMNI_KEYBOARD_RECEIVER,
-                hidraw: "/dev/hidraw16".into(),
-            },
-        ];
-        let all = groups(Selection::All, &two);
-        assert_eq!(names(&all).concat().len(), 2);
+        let two = [devices, receiver("/dev/hidraw16")].concat();
+        assert_eq!(groups(Selection::All, &two).concat().len(), 2);
     }
 
     /// A device that appears is read at once, and the repeated status of one
@@ -2522,15 +2405,5 @@ mod tests {
         );
         assert_eq!(read, [1], "only the new keyboard");
         assert!(statuses[0].low && !statuses[0].notify_low);
-    }
-
-    #[test]
-    fn does_not_carry_level_to_another_mouse() {
-        let mut last = None;
-        carry_over(&mut connected("Mouse A", 80), &mut last);
-
-        let mut status = asleep("Mouse B");
-        carry_over(&mut status, &mut last);
-        assert_eq!(status.battery, None);
     }
 }

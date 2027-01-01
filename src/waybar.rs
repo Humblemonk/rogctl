@@ -108,46 +108,58 @@ mod tests {
     }
 
     #[test]
-    fn connected() {
-        let l = line_of(&status(State::Connected, Some(80), false));
-        assert_eq!(l.text, "80%");
-        assert_eq!(l.alt, "connected");
-        assert_eq!(l.class, ["connected"]);
-        assert_eq!(l.percentage, Some(80));
-        assert_eq!(l.tooltip, "ROG Harpe II Ace\nBattery: 80% (discharging)");
+    fn shows_the_level_and_state() {
+        use State::{Asleep, Connected};
+        // text, alt, classes: tooltip, below the device's name
+        for (state, battery, charging, expected) in [
+            (
+                Connected,
+                Some(80),
+                false,
+                "80%, connected, connected: 80% (discharging)",
+            ),
+            (
+                Connected,
+                Some(20),
+                false,
+                "20%, connected, connected low: 20% (discharging)",
+            ),
+            (
+                Connected,
+                Some(20),
+                true,
+                "20%, charging, connected charging: 20% (charging)",
+            ),
+            (
+                Asleep,
+                Some(55),
+                false,
+                "55%, asleep, asleep: 55% (offline)",
+            ),
+            (Asleep, None, false, "?, asleep, asleep: offline"),
+        ] {
+            let l = line_of(&status(state, battery, charging));
+            let level = l.tooltip.strip_prefix("ROG Harpe II Ace\nBattery: ");
+            let class = l.class.join(" ");
+            let shown = format!("{}, {}, {class}: {}", l.text, l.alt, level.unwrap());
+            assert_eq!(shown, expected);
+            assert_eq!(l.percentage, battery);
+        }
     }
 
-    #[test]
-    fn low_until_charging() {
-        let l = line_of(&status(State::Connected, Some(20), false));
-        assert_eq!(l.class, ["connected", "low"]);
-
-        let l = line_of(&status(State::Connected, Some(20), true));
-        assert_eq!(l.alt, "charging");
-        assert_eq!(l.class, ["connected", "charging"]);
-        assert_eq!(l.tooltip, "ROG Harpe II Ace\nBattery: 20% (charging)");
-    }
-
-    #[test]
-    fn asleep_keeps_last_level() {
-        let l = line_of(&status(State::Asleep, Some(55), false));
-        assert_eq!(l.text, "55%");
-        assert_eq!(l.class, ["asleep"]);
-        assert_eq!(l.tooltip, "ROG Harpe II Ace\nBattery: 55% (offline)");
-
-        let l = line_of(&status(State::Asleep, None, false));
-        assert_eq!(l.text, "?");
-        assert_eq!(l.percentage, None);
-    }
-
+    /// Waybar hides a module whose `text` is empty; `percentage` is left out
+    /// rather than null.
     #[test]
     fn disconnected_hides_the_module() {
         let l = line(
             &Status::empty(State::Disconnected),
             "No supported keyboard found",
         );
-        assert_eq!(l.text, "");
-        assert_eq!(l.tooltip, "No supported keyboard found");
+        let json = serde_json::to_value(l).unwrap();
+        assert_eq!(json["text"], "");
+        assert_eq!(json["tooltip"], "No supported keyboard found");
+        assert_eq!(json["class"], serde_json::json!(["disconnected"]));
+        assert!(json.get("percentage").is_none());
     }
 
     #[test]
@@ -162,14 +174,5 @@ mod tests {
             l.tooltip,
             "ROG Harpe II Ace\nError: &lt;bad&gt; &amp; worse"
         );
-    }
-
-    /// Waybar needs `text`; `percentage` is left out rather than null.
-    #[test]
-    fn json_shape() {
-        let json = serde_json::to_value(line_of(&Status::empty(State::Disconnected))).unwrap();
-        assert_eq!(json["text"], "");
-        assert_eq!(json["class"], serde_json::json!(["disconnected"]));
-        assert!(json.get("percentage").is_none());
     }
 }
